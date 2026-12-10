@@ -1,0 +1,40 @@
+{
+  "expo": {
+    "name": "Максимум Операции",
+    "slug": "maximumoperations",
+    "version": "1.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "splash": {
+      "resizeMode": "contain",
+      "backgroundColor": "#f5f5f5"
+    },
+    "assetBundlePatterns": [
+      "**/*"
+    ],
+    "ios": {
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "com.alexdonev.maximumoperations",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/icon.png",
+        "backgroundColor": "#f5f5f5"
+      }
+    },
+    "plugins": [
+      "expo-updates"
+    ],
+    "updates": {
+      "url": "https://u.expo.dev/e82f871e-89f9-4a0d-944e-827e07568cc7"
+    },
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "e82f871e-89f9-4a0d-944e-827e07568cc7"
+      }
+    }
+  }
+}
