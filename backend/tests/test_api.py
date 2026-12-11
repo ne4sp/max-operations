@@ -1,0 +1,236 @@
+from io import BytesIO
+from uuid import uuid4
+
+import httpx
+import pytest
+from PIL import Image
+
+from app.main import app
+
+
+async def login(client: httpx.AsyncClient, username: str) -> dict:
+    response = await client.post(
+        "/api/v1/auth/login",
+        json={"username": username, "password": f"test-password-{username}"},
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+def authorization(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.mark.anyio
+async def test_login_refresh_and_logout(api_context: dict[str, object]) -> None:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        bad_login = await client.post(
+            "/api/v1/auth/login",
+            json={"username": "admin", "password": "wrong"},
+        )
+        assert bad_login.status_code == 401
+        assert bad_login.json()["error"]["code"] == "UNAUTHORIZED"
+        anonymous = await client.get("/api/v1/me")
+        assert anonymous.status_code == 401
+        assert anonymous.json()["error"]["code"] == "UNAUTHORIZED"
+
+        initial = await login(client, "admin")
+        me = await client.get(
+            "/api/v1/me",
+            headers=authorization(initial["accessToken"]),
+        )
+        assert me.status_code == 200
+        assert me.json()["role"] == "admin"
+
+        refreshed = await client.post(
+            "/api/v1/auth/refresh",
+            json={"refreshToken": initial["refreshToken"]},
+        )
+        assert refreshed.status_code == 200
+        assert refreshed.json()["refreshToken"] != initial["refreshToken"]
+
+        reused = await client.post(
+            "/api/v1/auth/refresh",
+            json={"refreshToken": initial["refreshToken"]},
+        )
+        assert reused.status_code == 401
+
+        logged_out = await client.post(
+            "/api/v1/auth/logout",
+            headers=authorization(refreshed.json()["accessToken"]),
+            json={"refreshToken": refreshed.json()["refreshToken"]},
+        )
+        assert logged_out.status_code == 200
+        rejected = await client.post(
+            "/api/v1/auth/refresh",
+            json={"refreshToken": refreshed.json()["refreshToken"]},
+        )
+        assert rejected.status_code == 401
+
+
+@pytest.mark.anyio
+async def test_request_lifecycle_photo_report_and_dashboard(
+    api_context: dict[str, object],
+) -> None:
+    ids = api_context["ids"]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        tenant_tokens = await login(client, "tenant")
+        master_tokens = await login(client, "master")
+        director_tokens = await login(client, "director")
+        admin_tokens = await login(client, "admin")
+        tenant_profile = await client.get(
+            "/api/v1/me",
+            headers=authorization(tenant_tokens["accessToken"]),
+        )
+        assert tenant_profile.json()["tenantId"] == str(ids["shop_id"])
+
+        denied = await client.post(
+            "/api/v1/categories",
+            headers=authorization(tenant_tokens["accessToken"]),
+            json={"name": "Запрещено"},
+        )
+        assert denied.status_code == 403
+
+        created_tenant = await client.post(
+            "/api/v1/tenants",
+            headers=authorization(admin_tokens["accessToken"]),
+            json={"name": "Новая точка", "floor": "2 этаж"},
+        )
+        assert created_tenant.status_code == 201
+        assert created_tenant.json()["isActive"] is True
+        created_category = await client.post(
+            "/api/v1/categories",
+            headers=authorization(admin_tokens["accessToken"]),
+            json={"name": "Электрика"},
+        )
+        assert created_category.status_code == 201
+        duplicate_category = await client.post(
+            "/api/v1/categories",
+            headers=authorization(admin_tokens["accessToken"]),
+            json={"name": "Электрика"},
+        )
+        assert duplicate_category.status_code == 409
+
+        request_payload = {
+            "tenantId": str(ids["shop_id"]),
+            "categoryId": str(ids["category_id"]),
+            "comment": "Течёт кран",
+            "clientRequestId": str(uuid4()),
+        }
+        created = await client.post(
+            "/api/v1/requests",
+            headers={
+                **authorization(tenant_tokens["accessToken"]),
+                "Idempotency-Key": request_payload["clientRequestId"],
+            },
+            json=request_payload,
+        )
+        assert created.status_code == 201, created.text
+        request = created.json()
+        assert request["status"] == "new"
+        assert request["tenantName"] == "Магазин"
+        assert request["floorSnapshot"] == "1 этаж"
+
+        retried = await client.post(
+            "/api/v1/requests",
+            headers={
+                **authorization(tenant_tokens["accessToken"]),
+                "Idempotency-Key": request_payload["clientRequestId"],
+            },
+            json=request_payload,
+        )
+        assert retried.status_code == 201
+        assert retried.json()["id"] == request["id"]
+        reused_key = await client.post(
+            "/api/v1/requests",
+            headers={
+                **authorization(tenant_tokens["accessToken"]),
+                "Idempotency-Key": request_payload["clientRequestId"],
+            },
+            json={**request_payload, "comment": "Другой текст"},
+        )
+        assert reused_key.status_code == 409
+
+        assigned = await client.post(
+            f"/api/v1/requests/{request['id']}/assign",
+            headers=authorization(master_tokens["accessToken"]),
+            json={"expectedVersion": 1},
+        )
+        assert assigned.status_code == 200
+        assert assigned.json()["status"] == "in_progress"
+
+        image_buffer = BytesIO()
+        Image.new("RGB", (4, 4), color="red").save(image_buffer, format="JPEG")
+        completed = await client.post(
+            f"/api/v1/requests/{request['id']}/photo-reports",
+            headers=authorization(master_tokens["accessToken"]),
+            params={"expectedVersion": 2},
+            files={"file": ("report.jpg", image_buffer.getvalue(), "image/jpeg")},
+        )
+        assert completed.status_code == 200
+        final_request = completed.json()
+        assert final_request["status"] == "done"
+        assert len(final_request["photoReports"]) == 1
+
+        photo = final_request["photoReports"][0]
+        downloaded = await client.get(
+            photo["fileUrl"],
+            headers=authorization(master_tokens["accessToken"]),
+        )
+        assert downloaded.status_code == 200
+        assert downloaded.headers["content-type"] == "image/jpeg"
+        assert downloaded.content == image_buffer.getvalue()
+
+        summary = await client.get(
+            "/api/v1/dashboard/summary",
+            headers=authorization(director_tokens["accessToken"]),
+        )
+        assert summary.status_code == 200
+        assert summary.json()["total"] == 1
+        assert summary.json()["done"] == 1
+
+        denied_summary = await client.get(
+            "/api/v1/dashboard/summary",
+            headers=authorization(tenant_tokens["accessToken"]),
+        )
+        assert denied_summary.status_code == 403
+
+        detail = await client.get(
+            f"/api/v1/requests/{request['id']}",
+            headers=authorization(admin_tokens["accessToken"]),
+        )
+        assert detail.status_code == 200
+        assert [event["eventType"] for event in detail.json()["events"]] == [
+            "request.created",
+            "request.assigned",
+            "request.completed",
+        ]
+
+        changes = await client.get(
+            "/api/v1/sync/changes",
+            headers=authorization(director_tokens["accessToken"]),
+        )
+        assert changes.status_code == 200
+        assert [item["id"] for item in changes.json()["items"]] == [request["id"]]
+        assert changes.json()["nextCursor"]
+
+        deactivated = await client.patch(
+            f"/api/v1/categories/{ids['category_id']}",
+            headers=authorization(admin_tokens["accessToken"]),
+            json={"isActive": False},
+        )
+        assert deactivated.status_code == 200
+        assert deactivated.json()["isActive"] is False
+        active_categories = await client.get(
+            "/api/v1/categories",
+            headers=authorization(tenant_tokens["accessToken"]),
+        )
+        assert {category["name"] for category in active_categories.json()} == {
+            "Электрика"
+        }

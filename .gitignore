@@ -2,6 +2,10 @@
 
 # dependencies
 node_modules/
+.venv/
+backend/.venv/
+__pycache__/
+*.py[cod]
 
 # Expo
 .expo/
@@ -31,6 +35,7 @@ yarn-error.*
 *.pem
 
 # local env files
+.env
 .env*.local
 
 # typescript
@@ -39,3 +44,8 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# Backend
+.pytest_cache/
+.ruff_cache/
+/data/
