@@ -14,6 +14,11 @@
 - Добавлены CLI для создания пользователей, Dockerfile, Compose с PostgreSQL,
   постоянные volumes и автоматическое применение миграций при старте.
 - Обновлены backend-инструкции и карта API.
+- Добавлены русскоязычные инструкции быстрого запуска в корневой `README.md`
+  и backend README.
+- Добавлен GitHub Actions workflow: backend-тесты и проверочная Docker-сборка
+  на push/PR в `main` или вручную; успешный push в `main` публикует образы
+  `latest` и commit SHA в GHCR. Автоматический деплой не включён.
 - Мобильная интеграция с вводом адреса сервера и ролевыми сценариями выполнена
   в рабочей копии и проверена, но файлы приложения намеренно не входят в эту
   публикацию в GitHub.
@@ -22,6 +27,8 @@
 
 - Backend: `uv run pytest` — 4 теста прошли, включая обе миграции на чистой
   SQLite-БД; `compileall` прошёл.
+- GitHub Actions workflow добавлен; запуск и создание GHCR package будут
+  подтверждены после push.
 - Expo: lint, `expo-doctor` (20/20), проверка совместимости зависимостей и
   Android JS bundle прошли.
 - Docker/PostgreSQL Compose smoke test не запускался: Docker CLI недоступен.
@@ -44,6 +51,7 @@
 
 ## Состав публикации
 
-В GitHub отправляются backend, Compose-конфигурация, backend-документация,
-обновлённая карта API и этот файл. Мобильные исходники и Expo-зависимости в
-этот push не включаются.
+В GitHub отправляются backend, Compose-конфигурация, русские README,
+обновлённая карта API, GitHub Actions workflow и этот файл. Успешный workflow
+публикует Docker image в приватный GHCR package. Мобильные исходники и
+Expo-зависимости в этот push не включаются.
