@@ -2,6 +2,7 @@ import { createServer as createHttpServer, request as httpRequest } from 'node:h
 import { request as httpsRequest } from 'node:https';
 import { Buffer } from 'node:buffer';
 import { readFile } from 'node:fs/promises';
+import { networkInterfaces } from 'node:os';
 import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -66,10 +67,23 @@ function isLoopbackAddress(address) {
     || address?.startsWith('::ffff:127.');
 }
 
-function isLoopbackHost(host) {
+function normalizeAddress(address) {
+  return address?.replace(/^::ffff:/i, '').split('%')[0].toLowerCase();
+}
+
+function isLocalMachineAddress(address) {
+  const normalized = normalizeAddress(address);
+  if (!normalized) return false;
+  if (isLoopbackAddress(address) || isLoopbackAddress(normalized)) return true;
+  return Object.values(networkInterfaces()).some((interfaces) =>
+    interfaces?.some((details) => normalizeAddress(details.address) === normalized),
+  );
+}
+
+function isLocalMachineHost(host) {
   try {
     const hostname = new URL(`http://${host}`).hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    return hostname === 'localhost' || isLoopbackAddress(hostname);
+    return hostname === 'localhost' || isLocalMachineAddress(hostname);
   } catch {
     return false;
   }
@@ -116,8 +130,8 @@ export function createServer({ apiUrl = 'http://127.0.0.1:8000' } = {}) {
 
     const requestUrl = new URL(request.url, 'http://localhost');
     if (requestUrl.pathname === '/__config') {
-      const canChangeApi = isLoopbackAddress(request.socket.remoteAddress)
-        && isLoopbackHost(request.headers.host);
+      const canChangeApi = isLocalMachineAddress(request.socket.remoteAddress)
+        && isLocalMachineHost(request.headers.host);
       if (request.method === 'GET') {
         return jsonResponse(response, 200, { apiUrl: targetApiUrl, canChangeApi });
       }

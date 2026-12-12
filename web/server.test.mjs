@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { createServer as createMockServer, request as httpRequest } from 'node:http';
+import { networkInterfaces } from 'node:os';
 import test from 'node:test';
 import { once } from 'node:events';
 
@@ -8,6 +9,11 @@ import { createServer, normalizeApiUrl } from './server.mjs';
 
 function listen(server) {
   server.listen(0, '127.0.0.1');
+  return once(server, 'listening').then(() => `http://127.0.0.1:${server.address().port}`);
+}
+
+function listenOnAllInterfaces(server) {
+  server.listen(0, '0.0.0.0');
   return once(server, 'listening').then(() => `http://127.0.0.1:${server.address().port}`);
 }
 
@@ -40,7 +46,7 @@ test('serves the panel and restricts API configuration changes to the local comp
   context.after(() => close(mockApi));
 
   const panel = createServer({ apiUrl: 'http://127.0.0.1:8000' });
-  const panelUrl = await listen(panel);
+  const panelUrl = await listenOnAllInterfaces(panel);
   context.after(() => close(panel));
 
   const page = await fetch(panelUrl);
@@ -53,6 +59,20 @@ test('serves the panel and restricts API configuration changes to the local comp
     apiUrl: 'http://127.0.0.1:8000',
     canChangeApi: true,
   });
+
+  const lanAddress = Object.values(networkInterfaces())
+    .flat()
+    .find((details) => details && !details.internal
+      && details.family === 'IPv4'
+      && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(details.address))
+    ?.address;
+  if (lanAddress) {
+    const lanConfig = await fetch(`http://${lanAddress}:${panel.address().port}/__config`);
+    assert.deepEqual(await lanConfig.json(), {
+      apiUrl: 'http://127.0.0.1:8000',
+      canChangeApi: true,
+    });
+  }
 
   const nonLocalHost = await new Promise((resolve, reject) => {
     const request = httpRequest(`${panelUrl}/__config`, { headers: { Host: 'panel.example' } }, (response) => {
