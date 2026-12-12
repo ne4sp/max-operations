@@ -1,5 +1,6 @@
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { Buffer } from 'node:buffer';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -59,8 +60,53 @@ function copyProxyHeaders(headers) {
   );
 }
 
+function isLoopbackAddress(address) {
+  return address === '::1'
+    || address?.startsWith('127.')
+    || address?.startsWith('::ffff:127.');
+}
+
+function isLoopbackHost(host) {
+  try {
+    const hostname = new URL(`http://${host}`).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return hostname === 'localhost' || isLoopbackAddress(hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isSameOrigin(origin, host) {
+  try {
+    const url = new URL(origin);
+    return url.protocol === 'http:' && url.host.toLowerCase() === host?.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+async function readJsonBody(request) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > 4096) {
+      const error = new Error('Параметры подключения слишком велики.');
+      error.statusCode = 413;
+      throw error;
+    }
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    const error = new Error('Некорректный JSON в настройках подключения.');
+    error.statusCode = 400;
+    throw error;
+  }
+}
+
 export function createServer({ apiUrl = 'http://127.0.0.1:8000' } = {}) {
-  const targetApiUrl = normalizeApiUrl(apiUrl);
+  let targetApiUrl = normalizeApiUrl(apiUrl);
 
   const server = createHttpServer(async (request, response) => {
     response.setHeader('Cache-Control', 'no-store');
@@ -69,6 +115,31 @@ export function createServer({ apiUrl = 'http://127.0.0.1:8000' } = {}) {
     }
 
     const requestUrl = new URL(request.url, 'http://localhost');
+    if (requestUrl.pathname === '/__config') {
+      const canChangeApi = isLoopbackAddress(request.socket.remoteAddress)
+        && isLoopbackHost(request.headers.host);
+      if (request.method === 'GET') {
+        return jsonResponse(response, 200, { apiUrl: targetApiUrl, canChangeApi });
+      }
+      if (request.method !== 'POST') {
+        response.setHeader('Allow', 'GET, POST');
+        return jsonResponse(response, 405, { error: 'Метод не поддерживается' });
+      }
+      if (!canChangeApi || (request.headers.origin && !isSameOrigin(request.headers.origin, request.headers.host))) {
+        return jsonResponse(response, 403, { error: 'Настраивать адрес API можно только с этого компьютера.' });
+      }
+      if (!request.headers['content-type']?.toLowerCase().startsWith('application/json')) {
+        return jsonResponse(response, 415, { error: 'Ожидается JSON с адресом API.' });
+      }
+      try {
+        const body = await readJsonBody(request);
+        targetApiUrl = normalizeApiUrl(body?.apiUrl);
+      } catch (error) {
+        return jsonResponse(response, error.statusCode || 400, { error: error.message });
+      }
+      return jsonResponse(response, 200, { apiUrl: targetApiUrl, canChangeApi: true });
+    }
+
     if (requestUrl.pathname === '/api/v1' || requestUrl.pathname.startsWith('/api/v1/')) {
       const target = new URL(targetApiUrl);
       const proxyOptions = {

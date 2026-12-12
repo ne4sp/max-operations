@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
-import { createServer as createMockServer } from 'node:http';
+import { createServer as createMockServer, request as httpRequest } from 'node:http';
 import test from 'node:test';
 import { once } from 'node:events';
 
@@ -31,8 +31,15 @@ test('normalizes valid API origins and rejects invalid targets', () => {
   }
 });
 
-test('serves the Russian application with security headers and no mutable API config', async (context) => {
-  const panel = createServer();
+test('serves the panel and restricts API configuration changes to the local computer', async (context) => {
+  const mockApi = createMockServer((request, response) => {
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ path: request.url, status: 'ok' }));
+  });
+  const apiUrl = await listen(mockApi);
+  context.after(() => close(mockApi));
+
+  const panel = createServer({ apiUrl: 'http://127.0.0.1:8000' });
   const panelUrl = await listen(panel);
   context.after(() => close(panel));
 
@@ -40,8 +47,60 @@ test('serves the Russian application with security headers and no mutable API co
   assert.equal(page.status, 200);
   assert.match(await page.text(), /Заявки на обслуживание · Максимум Операции/);
   assert.equal(page.headers.get('x-content-type-options'), 'nosniff');
-  assert.equal((await fetch(`${panelUrl}/__config`)).status, 404);
-  assert.equal((await fetch(`${panelUrl}/__config`, { method: 'POST' })).status, 405);
+
+  const config = await fetch(`${panelUrl}/__config`);
+  assert.deepEqual(await config.json(), {
+    apiUrl: 'http://127.0.0.1:8000',
+    canChangeApi: true,
+  });
+
+  const nonLocalHost = await new Promise((resolve, reject) => {
+    const request = httpRequest(`${panelUrl}/__config`, { headers: { Host: 'panel.example' } }, (response) => {
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', (chunk) => { body += chunk; });
+      response.on('end', () => resolve(JSON.parse(body)));
+    });
+    request.on('error', reject);
+    request.end();
+  });
+  assert.deepEqual(nonLocalHost, {
+    apiUrl: 'http://127.0.0.1:8000',
+    canChangeApi: false,
+  });
+
+  const crossOrigin = await fetch(`${panelUrl}/__config`, {
+    method: 'POST',
+    headers: {
+      Origin: 'http://malicious.example',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ apiUrl }),
+  });
+  assert.equal(crossOrigin.status, 403);
+
+  const invalid = await fetch(`${panelUrl}/__config`, {
+    method: 'POST',
+    headers: {
+      Origin: panelUrl,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ apiUrl: `${apiUrl}/api/v1` }),
+  });
+  assert.equal(invalid.status, 400);
+
+  const update = await fetch(`${panelUrl}/__config`, {
+    method: 'POST',
+    headers: {
+      Origin: panelUrl,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ apiUrl }),
+  });
+  assert.deepEqual(await update.json(), { apiUrl, canChangeApi: true });
+
+  const proxiedHealth = await fetch(`${panelUrl}/api/v1/health`);
+  assert.deepEqual(await proxiedHealth.json(), { path: '/api/v1/health', status: 'ok' });
 });
 
 test('proxies authenticated JSON and multipart uploads without changing the body', async (context) => {

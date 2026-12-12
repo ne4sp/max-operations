@@ -45,6 +45,9 @@ function readStoredSession() {
 }
 
 const state = {
+  apiUrl: '',
+  canChangeApi: null,
+  apiSettingsOpen: false,
   connection: 'unknown',
   session: readStoredSession(),
   tab: 'dashboard',
@@ -256,6 +259,7 @@ function render() {
           <div class="page-heading"><h1>${escapeHtml(shellTitle())}</h1><p>Заявки на обслуживание</p></div>
           <div class="topbar-right">
             <div class="service-status"><span class="connection-dot ${state.connection === 'online' ? 'online' : state.connection === 'offline' ? 'offline' : ''}" aria-hidden="true"></span>${state.connection === 'online' ? 'Сервис доступен' : state.connection === 'offline' ? 'Нет соединения' : 'Подключение…'}</div>
+            <button class="button secondary small" type="button" data-action="open-api-settings">Настроить API</button>
             <div class="account-chip" title="${escapeHtml(roleName(user?.role))}">
               <span class="account-avatar">${escapeHtml(avatar)}</span>
               <span class="account-name">${escapeHtml(accountLabel)}</span>
@@ -271,6 +275,7 @@ function render() {
       </section>
     </div>
     ${renderPhotoModal()}
+    ${renderApiSettingsModal()}
   `;
 }
 
@@ -280,6 +285,35 @@ function renderPhotoModal() {
     <div class="photo-modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(state.photoModalName)}">
       <button class="photo-modal-close" type="button" data-action="close-photo" aria-label="Закрыть">×</button>
       <img src="${escapeHtml(state.photoModalUrl)}" alt="${escapeHtml(state.photoModalName)}">
+    </div>
+  `;
+}
+
+function renderApiSettingsModal() {
+  if (!state.apiSettingsOpen) return '';
+  const canChange = state.canChangeApi !== false;
+  return `
+    <div class="api-config-modal" role="dialog" aria-modal="true" aria-labelledby="api-config-title">
+      <section class="card api-config-card">
+        <div class="card-title">
+          <div><h2 id="api-config-title">Подключение к API</h2><p>Адрес применяется ко всему веб-приложению.</p></div>
+          <button class="button secondary small" type="button" data-action="close-api-settings" aria-label="Закрыть">×</button>
+        </div>
+        <form id="server-form" class="form-stack">
+          <div class="field">
+            <label for="api-url">Адрес backend</label>
+            <input id="api-url" name="apiUrl" type="url" required value="${escapeHtml(state.apiUrl)}" placeholder="http://192.168.1.10:8000" ${canChange ? '' : 'disabled'}>
+            <span class="form-note">Укажите адрес и порт, без пути /api/v1. Например: http://192.168.1.10:8000</span>
+          </div>
+          ${canChange
+            ? '<div class="notice info">После сохранения соединение проверится автоматически. При смене API потребуется войти заново.</div>'
+            : '<div class="notice info">Менять адрес можно только на компьютере, где запущен веб-сервер. Откройте приложение на нём через http://127.0.0.1:&lt;порт&gt;.</div>'}
+          <div class="form-actions">
+            <button class="button" type="submit" ${canChange && !state.busy ? '' : 'disabled'}>Сохранить и проверить</button>
+            <button class="button secondary" type="button" data-action="close-api-settings">Отмена</button>
+          </div>
+        </form>
+      </section>
     </div>
   `;
 }
@@ -565,6 +599,36 @@ async function checkHealth(showMessage = false) {
     if (showMessage) setError(new Error(errorText(error)));
   }
   render();
+}
+
+async function connectServer(form) {
+  const apiUrl = new FormData(form).get('apiUrl');
+  const response = await fetch('/__config', {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ apiUrl }),
+  });
+  const result = await response.json().catch(() => null);
+  if (!response.ok) {
+    state.apiSettingsOpen = false;
+    throw new Error(result?.error || 'Не удалось сохранить адрес API.');
+  }
+
+  const changed = state.apiUrl !== result.apiUrl;
+  state.apiUrl = result.apiUrl;
+  state.canChangeApi = result.canChangeApi;
+  state.apiSettingsOpen = false;
+  if (changed) {
+    clearAccountData();
+    state.session = null;
+    sessionStorage.removeItem('maxops-web-session');
+  }
+  await checkHealth(false);
+  if (state.connection === 'online') {
+    setMessage(changed ? 'Адрес API обновлён, соединение установлено.' : 'Соединение с API проверено.');
+  } else {
+    setError(new Error(`Адрес сохранён (${state.apiUrl}), но API не отвечает.`));
+  }
 }
 
 async function loadReferences() {
@@ -853,6 +917,11 @@ document.addEventListener('click', (event) => {
     closePhotoModal();
     return;
   }
+  if (event.target.classList?.contains('api-config-modal')) {
+    state.apiSettingsOpen = false;
+    render();
+    return;
+  }
   const tabButton = event.target.closest('[data-tab]');
   if (tabButton) {
     const { tab } = tabButton.dataset;
@@ -878,6 +947,15 @@ document.addEventListener('click', (event) => {
     case 'clear-message':
       state.error = null;
       state.message = null;
+      render();
+      break;
+    case 'open-api-settings':
+      state.apiSettingsOpen = true;
+      render();
+      document.querySelector('#api-url')?.focus();
+      break;
+    case 'close-api-settings':
+      state.apiSettingsOpen = false;
       render();
       break;
     case 'refresh-dashboard':
@@ -946,6 +1024,10 @@ document.addEventListener('submit', (event) => {
   const form = event.target;
   if (!(form instanceof HTMLFormElement)) return;
   event.preventDefault();
+  if (form.id === 'server-form') {
+    perform(() => connectServer(form));
+    return;
+  }
   if (form.id === 'login-form') {
     perform(() => login(form));
     return;
@@ -1042,10 +1124,21 @@ document.addEventListener('change', (event) => {
 
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && state.photoModalUrl) closePhotoModal();
+  if (event.key === 'Escape' && state.apiSettingsOpen) {
+    state.apiSettingsOpen = false;
+    render();
+  }
 });
 
 async function initialize() {
   try {
+    const configResponse = await fetch('/__config');
+    const config = await configResponse.json();
+    if (!configResponse.ok || typeof config.apiUrl !== 'string') {
+      throw new Error(config.error || 'Не удалось прочитать адрес API.');
+    }
+    state.apiUrl = config.apiUrl;
+    state.canChangeApi = Boolean(config.canChangeApi);
     render();
     await checkHealth(false);
     if (state.session?.accessToken) {
