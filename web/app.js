@@ -1,0 +1,1078 @@
+const API_ROOT = '/api/v1';
+const ROLE_NAMES = {
+  admin: 'Главный администратор',
+  master: 'Исполнитель',
+  tenant: 'Администратор магазина',
+};
+const STATUS_NAMES = {
+  new: 'Новая',
+  in_progress: 'В работе',
+  done: 'Завершена',
+};
+const EVENT_NAMES = {
+  'request.created': 'Заявка создана',
+  'request.assigned': 'Заявка назначена',
+  'request.completed': 'Заявка завершена',
+};
+const NAV_ITEMS = {
+  admin: [
+    { id: 'dashboard', label: 'Обзор', icon: '▦' },
+    { id: 'requests', label: 'Заявки', icon: '◷' },
+    { id: 'references', label: 'Магазины и категории', icon: '◫' },
+    { id: 'account', label: 'Профиль', icon: '⚙' },
+  ],
+  tenant: [
+    { id: 'dashboard', label: 'Главная', icon: '▦' },
+    { id: 'requests', label: 'Заявки', icon: '◷' },
+    { id: 'account', label: 'Профиль', icon: '⚙' },
+  ],
+  master: [
+    { id: 'dashboard', label: 'Главная', icon: '▦' },
+    { id: 'requests', label: 'Мои задачи', icon: '◷' },
+    { id: 'account', label: 'Профиль', icon: '⚙' },
+  ],
+};
+let refreshInProgress;
+
+function readStoredSession() {
+  try {
+    const stored = sessionStorage.getItem('maxops-web-session');
+    return stored ? JSON.parse(stored) : null;
+  } catch {
+    sessionStorage.removeItem('maxops-web-session');
+    return null;
+  }
+}
+
+const state = {
+  connection: 'unknown',
+  session: readStoredSession(),
+  tab: 'dashboard',
+  message: null,
+  error: null,
+  dashboard: null,
+  tenants: [],
+  categories: [],
+  includeInactive: false,
+  requests: [],
+  requestCursor: null,
+  requestNextCursor: null,
+  requestFilters: {},
+  selectedRequest: null,
+  pendingRequest: null,
+  photoFile: null,
+  photoPreviewUrl: null,
+  photoModalUrl: null,
+  photoModalName: '',
+  busy: false,
+};
+
+const root = document.querySelector('#app');
+
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (char) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  })[char]);
+}
+
+function displayDate(value) {
+  if (!value) return '—';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? '—'
+    : new Intl.DateTimeFormat('ru-RU', { dateStyle: 'medium', timeStyle: 'short' }).format(date);
+}
+
+function displaySize(value) {
+  if (!Number.isFinite(value)) return '—';
+  return value < 1024 * 1024
+    ? `${Math.max(1, Math.round(value / 1024))} КБ`
+    : `${(value / 1024 / 1024).toFixed(1)} МБ`;
+}
+
+function makeUuid() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (char) => {
+    const random = Math.floor(Math.random() * 16);
+    return (char === 'x' ? random : (random & 0x3) | 0x8).toString(16);
+  });
+}
+
+function setMessage(text, kind = 'success') {
+  state.message = { text, kind };
+  state.error = null;
+}
+
+function setError(error) {
+  const details = error?.details?.length
+    ? `\n${error.details.map((item) => `${item.field}: ${item.message}`).join('\n')}`
+    : '';
+  state.error = `${error?.message || 'Неизвестная ошибка'}${details}`;
+  state.message = null;
+}
+
+function errorText(error) {
+  if (error?.name === 'TypeError' && error.message === 'Failed to fetch') {
+    return 'Не удалось подключиться. Проверьте адрес backend и доступность сервера.';
+  }
+  return error?.message || 'Неизвестная ошибка';
+}
+
+async function api(path, options = {}) {
+  const send = (accessToken, requestBody = options.body) => {
+    const headers = { Accept: 'application/json', ...options.headers };
+    let body = requestBody;
+    if (body && !(body instanceof FormData)) {
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify(body);
+    }
+    if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
+    return fetch(`${API_ROOT}${path}`, {
+      method: options.method || 'GET',
+      headers,
+      body,
+      signal: AbortSignal.timeout(options.timeout || 120_000),
+    });
+  };
+  let response = await send(
+    options.authenticated === false ? null : state.session?.accessToken,
+  );
+  if (
+    response.status === 401
+    && options.authenticated !== false
+    && path !== '/auth/refresh'
+    && state.session?.refreshToken
+  ) {
+    if (!refreshInProgress) {
+      refreshInProgress = (async () => {
+        const refreshed = await fetch(`${API_ROOT}/auth/refresh`, {
+          method: 'POST',
+          headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refreshToken: state.session.refreshToken }),
+          signal: AbortSignal.timeout(15_000),
+        });
+        const refreshedSession = await refreshed.json().catch(() => null);
+        if (!refreshed.ok || !refreshedSession?.accessToken) {
+          state.session = null;
+          sessionStorage.removeItem('maxops-web-session');
+          throw new Error('Сессия истекла. Войдите снова.');
+        }
+        state.session = refreshedSession;
+        sessionStorage.setItem('maxops-web-session', JSON.stringify(refreshedSession));
+        return refreshedSession;
+      })().finally(() => {
+        refreshInProgress = null;
+      });
+    }
+    const refreshedSession = await refreshInProgress;
+    const retryBody = path === '/auth/logout' && options.body
+      ? { ...options.body, refreshToken: refreshedSession.refreshToken }
+      : options.body;
+    response = await send(refreshedSession.accessToken, retryBody);
+  }
+  if (response.status === 204) return null;
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    const error = new Error(
+      payload?.error?.message
+        || (typeof payload?.error === 'string' ? payload.error : null)
+        || payload?.detail
+        || `Ошибка сервера (${response.status})`,
+    );
+    error.status = response.status;
+    error.code = payload?.error?.code;
+    error.details = payload?.error?.details;
+    throw error;
+  }
+  if (payload === null) throw new Error('Сервер вернул некорректный JSON');
+  return payload;
+}
+
+function currentUser() {
+  return state.session?.user || null;
+}
+
+function hasRole(...roles) {
+  return roles.includes(currentUser()?.role);
+}
+
+function roleName(role) {
+  return ROLE_NAMES[role] || role || 'Не авторизован';
+}
+
+function requestStatus(status) {
+  return `<span class="status status-${escapeHtml(status)}">${escapeHtml(STATUS_NAMES[status] || status)}</span>`;
+}
+
+function navButtons() {
+  const items = NAV_ITEMS[currentUser()?.role] || [];
+  return items.map((item) => `
+    <button class="nav-button ${state.tab === item.id ? 'active' : ''}" type="button" data-tab="${item.id}">
+      <span class="nav-icon" aria-hidden="true">${item.icon}</span><span>${item.label}</span>
+    </button>
+  `).join('');
+}
+
+function messageBlock() {
+  if (state.error) {
+    return `<div class="message error" role="alert"><span>${escapeHtml(state.error).replace(/\n/g, '<br>')}</span><button class="message-close" type="button" data-action="clear-message" aria-label="Закрыть">×</button></div>`;
+  }
+  if (state.message) {
+    return `<div class="message ${state.message.kind === 'info' ? 'info' : ''}" role="status"><span>${escapeHtml(state.message.text)}</span><button class="message-close" type="button" data-action="clear-message" aria-label="Закрыть">×</button></div>`;
+  }
+  return '';
+}
+
+function shellTitle() {
+  const active = (NAV_ITEMS[currentUser()?.role] || []).find((item) => item.id === state.tab);
+  return active?.label || 'Обзор';
+}
+
+function render() {
+  const user = currentUser();
+  const accountLabel = user ? user.displayName : 'Не выполнен вход';
+  const avatar = user ? user.displayName.slice(0, 1).toUpperCase() : '?';
+
+  root.innerHTML = `
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark">МО</div>
+          <div><div class="brand-name">Максимум Операции</div><div class="brand-caption">Заявки на обслуживание</div></div>
+        </div>
+        <div class="nav-label">Рабочее пространство</div>
+        <nav class="nav-list" aria-label="Основная навигация">${navButtons()}</nav>
+        <div class="sidebar-foot">
+          Сервис управления заявками<br>
+          <strong>Максимум Операции</strong>
+        </div>
+      </aside>
+      <section class="workspace">
+        <header class="topbar">
+          <div class="page-heading"><h1>${escapeHtml(shellTitle())}</h1><p>Заявки на обслуживание</p></div>
+          <div class="topbar-right">
+            <div class="service-status"><span class="connection-dot ${state.connection === 'online' ? 'online' : state.connection === 'offline' ? 'offline' : ''}" aria-hidden="true"></span>${state.connection === 'online' ? 'Сервис доступен' : state.connection === 'offline' ? 'Нет соединения' : 'Подключение…'}</div>
+            <div class="account-chip" title="${escapeHtml(roleName(user?.role))}">
+              <span class="account-avatar">${escapeHtml(avatar)}</span>
+              <span class="account-name">${escapeHtml(accountLabel)}</span>
+            </div>
+          </div>
+        </header>
+        <nav class="mobile-nav" aria-label="Основная навигация">${navButtons()}</nav>
+        <main class="main">
+          <div class="message-stack">${messageBlock()}</div>
+          ${user ? renderView() : renderLogin()}
+          <div class="footer-note">Рабочий сервис заявок · Максимум Операции</div>
+        </main>
+      </section>
+    </div>
+    ${renderPhotoModal()}
+  `;
+}
+
+function renderPhotoModal() {
+  if (!state.photoModalUrl) return '';
+  return `
+    <div class="photo-modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(state.photoModalName)}">
+      <button class="photo-modal-close" type="button" data-action="close-photo" aria-label="Закрыть">×</button>
+      <img src="${escapeHtml(state.photoModalUrl)}" alt="${escapeHtml(state.photoModalName)}">
+    </div>
+  `;
+}
+
+function renderLogin() {
+  return `
+    <div class="login-wrap">
+      <section class="card login-card">
+        <div class="login-brand"><div class="brand-mark">МО</div><div><div class="brand-name">Максимум Операции</div><div class="brand-caption">Заявки на обслуживание</div></div></div>
+        <h2>Вход в систему</h2>
+        <p>Войдите под своей учётной записью, чтобы создать или обработать заявку.</p>
+        <form id="login-form" class="form-stack">
+          <div class="field"><label for="username">Логин</label><input id="username" name="username" autocomplete="username" required maxlength="80"></div>
+          <div class="field"><label for="password">Пароль</label><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="256"></div>
+          <div class="login-actions"><button class="button" type="submit" ${state.busy ? 'disabled' : ''}>Войти</button></div>
+        </form>
+        <div class="notice info space-top">Для получения доступа обратитесь к главному администратору.</div>
+      </section>
+    </div>
+  `;
+}
+
+function renderView() {
+  if (!NAV_ITEMS[currentUser()?.role]) {
+    return '<div class="notice error">Для этой учётной записи веб-доступ не настроен. Обратитесь к главному администратору.</div>';
+  }
+  switch (state.tab) {
+    case 'requests': return renderRequests();
+    case 'references': return renderReferences();
+    case 'account': return renderAccount();
+    default: return renderDashboard();
+  }
+}
+
+function renderRoleSummary() {
+  const counts = state.requests.reduce((result, request) => {
+    result[request.status] = (result[request.status] || 0) + 1;
+    return result;
+  }, {});
+  const caption = hasRole('tenant')
+    ? 'Заявки, созданные вашим магазином'
+    : 'Новые и назначенные вам заявки';
+  return `
+    <section class="stats-grid">
+      ${statCard('Новые', counts.new || 0, 'Ожидают исполнителя', '◷')}
+      ${statCard('В работе', counts.in_progress || 0, 'Выполняются', '↗')}
+      ${statCard('Завершены', counts.done || 0, 'С фотоотчётом', '✓')}
+      ${statCard('На странице', state.requests.length, caption, '▦')}
+    </section>
+    <section class="card">
+      <div class="card-title"><div><h3>${hasRole('tenant') ? 'Последние заявки магазина' : 'Ваши задачи'}</h3><p>${escapeHtml(caption)}</p></div><button class="button secondary small" type="button" data-action="load-requests">Обновить</button></div>
+      ${renderRequestTable(state.requests.slice(0, 5))}
+    </section>
+  `;
+}
+
+function renderDashboard() {
+  if (!hasRole('admin')) {
+    return `
+      <div class="page-tools"><div><h2>${hasRole('tenant') ? 'Заявки вашего магазина' : 'Задачи исполнителя'}</h2><p>${hasRole('tenant') ? 'Создавайте обращения и следите за их выполнением.' : 'Берите новые заявки в работу и прикладывайте фотоотчёт.'}</p></div>
+        <button class="button" type="button" data-tab="requests">Открыть заявки</button></div>
+      ${renderRoleSummary()}
+      ${hasRole('tenant') ? renderCreateRequest() : ''}
+    `;
+  }
+  if (!state.dashboard) {
+    return `<div class="page-tools"><div><h2>Сводка организации</h2><p>Общее состояние заявок по статусам.</p></div><button class="button secondary" type="button" data-action="refresh-dashboard">Обновить</button></div><div class="card empty-state">Загрузка сводки…</div>`;
+  }
+  const data = state.dashboard;
+  return `
+    <div class="page-tools"><div><h2>Обзор организации</h2><p>Текущая статистика заявок и последние обращения.</p></div><button class="button secondary" type="button" data-action="refresh-dashboard">Обновить</button></div>
+    <section class="stats-grid">
+      ${statCard('Всего заявок', data.total, 'За всё время', '▦')}
+      ${statCard('Новые', data.new, 'Ожидают назначения', '◷')}
+      ${statCard('В работе', data.inProgress, 'Назначены мастерам', '↗')}
+      ${statCard('Завершены', data.done, 'С фотоотчётом', '✓')}
+    </section>
+    <section class="card">
+      <div class="card-title"><div><h3>Последние заявки</h3><p>Пять последних обращений во всей организации</p></div><button class="button ghost small" type="button" data-tab="requests">Все заявки →</button></div>
+      ${renderRequestTable(data.latestRequests || [])}
+    </section>
+  `;
+}
+
+function statCard(label, value, caption, icon) {
+  return `<div class="stat-card"><div class="stat-label">${icon} &nbsp;${escapeHtml(label)}</div><div class="stat-value">${Number(value) || 0}</div><div class="stat-caption">${escapeHtml(caption)}</div></div>`;
+}
+
+function tenantOptions(selected = '') {
+  return `<option value="">Выберите магазин</option>${state.tenants.map((tenant) => `
+    <option value="${escapeHtml(tenant.id)}" ${selected === tenant.id ? 'selected' : ''} ${tenant.isActive ? '' : 'disabled'}>
+      ${escapeHtml(tenant.name)} · ${escapeHtml(tenant.floor)}${tenant.isActive ? '' : ' (неактивен)'}
+    </option>
+  `).join('')}`;
+}
+
+function categoryOptions(selected = '') {
+  return `<option value="">Выберите категорию</option>${state.categories.map((category) => `
+    <option value="${escapeHtml(category.id)}" ${selected === category.id ? 'selected' : ''} ${category.isActive ? '' : 'disabled'}>
+      ${escapeHtml(category.name)}${category.isActive ? '' : ' (неактивна)'}
+    </option>
+  `).join('')}`;
+}
+
+function renderRequests() {
+  const filters = state.requestFilters;
+  const canCreate = hasRole('tenant');
+  return `
+    <div class="page-tools"><div><h2>Заявки</h2><p>Фильтрация, история, назначение и завершение с фотоотчётом.</p></div><div class="tool-actions"><button class="button secondary" type="button" data-action="load-requests">Обновить список</button></div></div>
+    ${canCreate ? renderCreateRequest() : ''}
+    <section class="card">
+      <div class="card-title"><div><h3>Фильтры</h3><p>Можно отфильтровать заявки по статусу, магазину, исполнителю и дате.</p></div></div>
+      <form id="request-filter-form" class="form-stack">
+        <div class="field-grid four">
+          <div class="field"><span class="field-label">Статусы</span><div class="status-filter-list">${Object.entries(STATUS_NAMES).map(([key, label]) => `<label class="checkbox-field"><input type="checkbox" name="status" value="${key}" ${(filters.statuses || []).includes(key) ? 'checked' : ''}>${label}</label>`).join('')}</div></div>
+          <div class="field"><label for="filter-tenant">Магазин</label><select id="filter-tenant" name="tenantId"><option value="">Все магазины</option>${tenantOptions(filters.tenantId || '')}</select></div>
+          <div class="field"><label for="filter-assignee">UUID исполнителя</label><input id="filter-assignee" name="assignedTo" value="${escapeHtml(filters.assignedTo || '')}" placeholder="Необязательно"></div>
+          <div class="field"><label for="filter-limit">Лимит (1–100)</label><input id="filter-limit" name="limit" type="number" min="1" max="100" value="${escapeHtml(filters.limit || 30)}"></div>
+        </div>
+        <div class="field-grid">
+          <div class="field"><label for="created-after">Создана после</label><input id="created-after" name="createdAfter" type="datetime-local" value="${escapeHtml(filters.createdAfter || '')}"></div>
+          <div class="field"><label for="created-before">Создана до</label><input id="created-before" name="createdBefore" type="datetime-local" value="${escapeHtml(filters.createdBefore || '')}"></div>
+        </div>
+        <div class="form-actions"><button class="button" type="submit">Применить фильтры</button><button class="button secondary" type="button" data-action="clear-request-filters">Сбросить</button></div>
+      </form>
+    </section>
+    <section class="card">
+      <div class="card-title"><div><h3>Список заявок</h3><p>${state.requests.length} записей на этой странице</p></div><div class="tool-actions"><button class="button secondary small" type="button" data-action="next-requests" ${state.requestNextCursor ? '' : 'disabled'}>Следующая страница →</button></div></div>
+      ${renderRequestTable(state.requests)}
+    </section>
+    ${state.selectedRequest ? renderRequestDetail(state.selectedRequest) : ''}
+  `;
+}
+
+function renderCreateRequest() {
+  const pending = state.pendingRequest;
+  return `
+    <section class="card">
+      <div class="card-title"><div><h3>Новая заявка</h3><p>Укажите категорию и опишите, что требуется обслужить.</p></div></div>
+      <form id="create-request-form" class="form-stack">
+        <div class="field-grid">
+          <div class="field"><label for="create-tenant">Магазин</label><select id="create-tenant" name="tenantId" required>${tenantOptions(pending?.payload.tenantId || currentUser()?.tenantId || '')}</select></div>
+          <div class="field"><label for="create-category">Категория</label><select id="create-category" name="categoryId" required>${categoryOptions(pending?.payload.categoryId || '')}</select></div>
+        </div>
+        <div class="field"><label for="create-comment">Описание</label><textarea id="create-comment" name="comment" maxlength="4000" placeholder="Опишите проблему">${escapeHtml(pending?.payload.comment || '')}</textarea></div>
+        <div class="form-actions"><button class="button" type="submit" ${state.busy ? 'disabled' : ''}>${pending ? 'Повторить отправку' : 'Отправить заявку'}</button>
+          ${pending ? '<span class="form-note">Повторная отправка использует тот же запрос.</span>' : ''}</div>
+      </form>
+    </section>
+  `;
+}
+
+function renderRequestTable(items) {
+  if (!items.length) {
+    return `<div class="empty-state"><div><div class="empty-icon">◷</div><strong>Заявок пока нет</strong>Попробуйте изменить фильтры или обновить список.</div></div>`;
+  }
+  return `
+    <div class="table-wrap"><table class="data-table">
+      <thead><tr><th>Заявка</th><th>Магазин</th><th>Категория</th><th>Статус</th><th>Создана</th><th>Версия</th></tr></thead>
+      <tbody>${items.map((item) => `
+        <tr>
+          <td><button class="row-button" type="button" data-action="open-request" data-id="${escapeHtml(item.id)}">${escapeHtml(item.id.slice(0, 8))}…</button><div class="table-secondary">Этаж ${escapeHtml(item.floorSnapshot || '—')}</div></td>
+          <td>${escapeHtml(item.tenantName)}</td><td>${escapeHtml(item.categoryName)}</td><td>${requestStatus(item.status)}</td>
+          <td>${escapeHtml(displayDate(item.createdAt))}</td><td>${escapeHtml(item.version)}</td>
+        </tr>`).join('')}</tbody>
+    </table></div>
+  `;
+}
+
+function detailItem(label, value) {
+  return `<div class="detail-item"><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value || '—')}</dd></div>`;
+}
+
+function renderRequestDetail(request) {
+  const canAssign = hasRole('admin', 'master') && request.status === 'new';
+  const canComplete = hasRole('admin', 'master') && request.status === 'in_progress';
+  const canMasterSelfAssign = hasRole('master') && request.status === 'new';
+  const events = request.events || [];
+  return `
+    <section class="card" id="request-detail">
+      <div class="card-title">
+        <div><h3>Заявка ${escapeHtml(request.id.slice(0, 8))}…</h3><p>${escapeHtml(request.tenantName)} · ${escapeHtml(request.categoryName)}</p></div>
+        <div class="tool-actions">${requestStatus(request.status)}<button class="button secondary small" type="button" data-action="close-request">Закрыть</button></div>
+      </div>
+      <div class="detail-grid">
+        <div class="form-stack">
+          <div class="detail-list">
+            ${detailItem('ID', request.id)}
+            ${detailItem('Статус / версия', `${STATUS_NAMES[request.status] || request.status} · ${request.version}`)}
+            ${detailItem('Магазин / этаж', `${request.tenantName} · ${request.floorSnapshot}`)}
+            ${detailItem('Категория', request.categoryName)}
+            ${detailItem('Создана', displayDate(request.createdAt))}
+            ${detailItem('Завершена', displayDate(request.completedAt))}
+            ${detailItem('ID автора', request.createdBy)}
+            ${detailItem('ID исполнителя', request.assignedTo)}
+          </div>
+          <div class="notice info">${escapeHtml(request.comment || 'Комментарий не указан')}</div>
+          ${canMasterSelfAssign ? `<div class="form-actions"><button class="button" type="button" data-action="assign-self" data-id="${escapeHtml(request.id)}">Назначить себе</button><span class="form-note">Версия ${escapeHtml(request.version)} отправится для защиты от конфликта.</span></div>` : ''}
+          ${canAssign && hasRole('admin') ? `
+            <form id="assign-form" class="form-stack">
+              <div class="field"><label for="master-id">UUID активного мастера</label><input id="master-id" name="masterId" required placeholder="UUID пользователя с ролью master"></div>
+              <div class="form-actions"><button class="button" type="submit">Назначить мастера</button><span class="form-note">Назначение переводит заявку в статус «В работе».</span></div>
+            </form>` : ''}
+          ${canComplete ? `
+            <form id="complete-form" class="form-stack">
+              <div class="field"><label for="photo-file">Фото выполненной работы</label><input id="photo-file" name="file" type="file" accept="image/*" capture="environment"><span class="form-note">JPEG, PNG или WebP, не более 10 МБ. Можно сделать снимок или выбрать его из галереи.</span></div>
+              ${state.photoPreviewUrl ? `<div class="upload-preview"><img src="${escapeHtml(state.photoPreviewUrl)}" alt="Предварительный просмотр фотоотчёта"><div><strong>${escapeHtml(state.photoFile?.name || 'Фотоотчёт')}</strong><span>${escapeHtml(displaySize(state.photoFile?.size || 0))}</span></div><button class="button secondary small" type="button" data-action="clear-photo">Убрать фото</button></div>` : ''}
+              <div class="form-actions"><button class="button" type="submit" ${state.busy || !state.photoFile ? 'disabled' : ''}>Загрузить фото и завершить</button><span class="form-note">Заявка будет завершена после успешной загрузки.</span></div>
+            </form>` : ''}
+        </div>
+        <div class="form-stack">
+          <section><div class="card-title"><div><h3>История событий</h3><p>${events.length} событий</p></div></div>
+            ${events.length ? `<div class="event-list">${events.map((event) => `<div class="event-item"><div class="event-marker"></div><div><div class="event-name">${escapeHtml(EVENT_NAMES[event.eventType] || event.eventType)}</div><div class="event-date">${escapeHtml(displayDate(event.occurredAt))} · ${escapeHtml(event.actorId.slice(0, 8))}…</div>${Object.keys(event.details || {}).length ? `<pre class="event-details">${escapeHtml(JSON.stringify(event.details, null, 2))}</pre>` : ''}</div></div>`).join('')}</div>` : '<div class="muted">История пуста</div>'}
+          </section>
+          <section>          <div class="card-title"><div><h3>Фотоотчёты</h3><p>${(request.photoReports || []).length} файлов</p></div></div>
+                ${request.photoReports?.length ? `<div class="photo-grid">${request.photoReports.map((photo) => `<div class="photo-item"><button class="photo-preview" type="button" data-action="view-photo" data-request="${escapeHtml(request.id)}" data-report="${escapeHtml(photo.id)}" aria-label="Просмотреть фотоотчёт"><span aria-hidden="true">Изображение</span></button><div class="photo-meta">${escapeHtml(photo.contentType)}<br>${escapeHtml(displaySize(photo.sizeBytes))} · ${escapeHtml(displayDate(photo.createdAt))}</div><button class="button secondary small" type="button" data-action="download-photo" data-request="${escapeHtml(request.id)}" data-report="${escapeHtml(photo.id)}">Скачать</button></div>`).join('')}</div>` : '<div class="muted">Фотоотчёт пока не добавлен.</div>'}
+          </section>
+        </div>
+      </div>
+    </section>
+  `;
+}
+
+function renderReferences() {
+  const admin = hasRole('admin');
+  return `
+    <div class="page-tools"><div><h2>Магазины и категории</h2><p>Настройте справочники, используемые при создании заявок.</p></div>
+      <div class="tool-actions"><label class="checkbox-field"><input type="checkbox" id="include-inactive" ${state.includeInactive ? 'checked' : ''}>Показать неактивные</label><button class="button secondary" type="button" data-action="load-references">Обновить</button></div>
+    </div>
+    ${admin ? `
+      <div class="notice info space-top">Учётные записи администраторов магазинов и исполнителей создаются через CLI backend.</div>
+      <div class="detail-grid">
+        <section class="card"><div class="card-title"><div><h3>Добавить магазин</h3><p>Название и этаж обязательны.</p></div></div>
+          <form id="create-tenant-form" class="form-stack"><div class="field"><label for="tenant-name">Название</label><input id="tenant-name" name="name" maxlength="120" required></div><div class="field"><label for="tenant-floor">Этаж / расположение</label><input id="tenant-floor" name="floor" maxlength="120" required></div><div class="form-actions"><button class="button" type="submit">Создать магазин</button></div></form>
+        </section>
+        <section class="card"><div class="card-title"><div><h3>Добавить категорию</h3><p>Название должно быть уникальным.</p></div></div>
+          <form id="create-category-form" class="form-stack"><div class="field"><label for="category-name">Название</label><input id="category-name" name="name" maxlength="120" required></div><div class="form-actions"><button class="button" type="submit">Создать категорию</button></div></form>
+        </section>
+      </div>` : '<div class="notice info">Просмотр доступен авторизованным пользователям; создавать и изменять справочники может только администратор.</div>'}
+    <div class="detail-grid space-top">
+      <section class="card"><div class="card-title"><div><h3>Магазины</h3><p>${state.tenants.length} записей</p></div></div>${renderTenantTable()}</section>
+      <section class="card"><div class="card-title"><div><h3>Категории</h3><p>${state.categories.length} записей</p></div></div>${renderCategoryTable()}</section>
+    </div>
+  `;
+}
+
+function renderTenantTable() {
+  if (!state.tenants.length) return '<div class="empty-state">Список магазинов пуст.</div>';
+  return `<div class="table-wrap"><table class="data-table"><thead><tr><th>Магазин / ID</th>${hasRole('admin') ? '<th>Редактирование</th><th>Состояние</th>' : '<th>Этаж</th>'}</tr></thead><tbody>${state.tenants.map((tenant) => `<tr><td><span class="table-primary">${escapeHtml(tenant.name)}</span><div class="table-secondary">${escapeHtml(tenant.id)}</div>${hasRole('admin') ? `<div class="table-secondary">Этаж: ${escapeHtml(tenant.floor)}</div>` : ''}</td>${hasRole('admin') ? `<td><form id="update-tenant-${escapeHtml(tenant.id)}" class="reference-edit-form"><input class="inline-input" name="name" aria-label="Название магазина" maxlength="120" required value="${escapeHtml(tenant.name)}"><input class="inline-input" name="floor" aria-label="Этаж магазина" maxlength="120" required value="${escapeHtml(tenant.floor)}"><button class="button secondary small" type="submit">Сохранить</button></form></td><td><span class="status ${tenant.isActive ? 'status-done' : 'status-inactive'}">${tenant.isActive ? 'Активен' : 'Неактивен'}</span><button class="button ${tenant.isActive ? 'danger' : 'secondary'} small block-top" type="button" data-action="toggle-tenant" data-id="${escapeHtml(tenant.id)}" data-active="${tenant.isActive}">${tenant.isActive ? 'Деактивировать' : 'Активировать'}</button></td>` : `<td>${escapeHtml(tenant.floor)}</td>`}</tr>`).join('')}</tbody></table></div>`;
+}
+
+function renderCategoryTable() {
+  if (!state.categories.length) return '<div class="empty-state">Список категорий пуст.</div>';
+  return `<div class="table-wrap"><table class="data-table"><thead><tr><th>Категория / ID</th>${hasRole('admin') ? '<th>Редактирование</th><th>Состояние</th>' : ''}</tr></thead><tbody>${state.categories.map((category) => `<tr><td><span class="table-primary">${escapeHtml(category.name)}</span><div class="table-secondary">${escapeHtml(category.id)}</div></td>${hasRole('admin') ? `<td><form id="update-category-${escapeHtml(category.id)}" class="reference-edit-form"><input class="inline-input" name="name" aria-label="Название категории" maxlength="120" required value="${escapeHtml(category.name)}"><button class="button secondary small" type="submit">Сохранить</button></form></td><td><span class="status ${category.isActive ? 'status-done' : 'status-inactive'}">${category.isActive ? 'Активна' : 'Неактивна'}</span><button class="button ${category.isActive ? 'danger' : 'secondary'} small block-top" type="button" data-action="toggle-category" data-id="${escapeHtml(category.id)}" data-active="${category.isActive}">${category.isActive ? 'Деактивировать' : 'Активировать'}</button></td>` : ''}</tr>`).join('')}</tbody></table></div>`;
+}
+
+function renderAccount() {
+  const user = currentUser();
+  if (!user) return '';
+  return `
+    <div class="page-tools"><div><h2>Профиль</h2><p>Информация об учётной записи.</p></div><button class="button danger" type="button" data-action="logout">Выйти</button></div>
+    <section class="card">
+      <div class="card-title"><div><h3>Личные данные</h3><p>${escapeHtml(roleName(user.role))}</p></div><span class="role-pill">${escapeHtml(roleName(user.role))}</span></div>
+      <dl class="detail-list">
+        ${detailItem('Имя', user.displayName)}
+        ${detailItem('Логин', user.username)}
+        ${detailItem('ID магазина', user.tenantId)}
+        ${detailItem('Учётная запись', user.isActive ? 'Активна' : 'Неактивна')}
+      </dl>
+      <div class="form-actions"><button class="button secondary" type="button" data-action="load-me">Обновить профиль</button></div>
+    </section>
+  `;
+}
+
+async function checkHealth(showMessage = false) {
+  try {
+    const result = await api('/health', { authenticated: false, timeout: 8000 });
+    if (result.status !== 'ok') throw new Error('Backend ответил, но состояние health не равно ok.');
+    state.connection = 'online';
+    if (showMessage) setMessage('Сервис доступен.');
+  } catch (error) {
+    state.connection = 'offline';
+    if (showMessage) setError(new Error(errorText(error)));
+  }
+  render();
+}
+
+async function loadReferences() {
+  const inactive = state.includeInactive ? '?includeInactive=true' : '';
+  const [tenants, categories] = await Promise.all([
+    api(`/tenants${inactive}`),
+    api(`/categories${inactive}`),
+  ]);
+  state.tenants = tenants;
+  state.categories = categories;
+}
+
+function requestQuery(filters = state.requestFilters, cursor = '') {
+  const params = new URLSearchParams();
+  for (const status of filters.statuses || []) params.append('status', status);
+  if (filters.tenantId) params.set('tenantId', filters.tenantId);
+  if (filters.assignedTo) params.set('assignedTo', filters.assignedTo);
+  if (filters.createdAfter) params.set('createdAfter', new Date(filters.createdAfter).toISOString());
+  if (filters.createdBefore) params.set('createdBefore', new Date(filters.createdBefore).toISOString());
+  params.set('limit', String(filters.limit || 30));
+  if (cursor) params.set('cursor', cursor);
+  return params.toString();
+}
+
+async function loadRequests(cursor = '') {
+  const result = await api(`/requests?${requestQuery(state.requestFilters, cursor)}`);
+  state.requests = result.items || [];
+  state.requestNextCursor = result.nextCursor;
+  state.requestCursor = cursor;
+}
+
+async function loadRequest(id) {
+  clearPhotoPreview();
+  state.tab = 'requests';
+  state.selectedRequest = await api(`/requests/${encodeURIComponent(id)}`);
+  requestAnimationFrame(() => {
+    document.querySelector('#request-detail')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+}
+
+async function refreshCurrentData() {
+  const user = currentUser();
+  if (!user) return;
+  const tasks = [];
+  if (user.role === 'admin') {
+    tasks.push(api('/dashboard/summary').then((value) => { state.dashboard = value; }));
+  }
+  tasks.push(loadReferences());
+  tasks.push(loadRequests());
+  const results = await Promise.allSettled(tasks);
+  const failed = results.find((result) => result.status === 'rejected');
+  if (failed) throw failed.reason;
+}
+
+async function perform(action) {
+  if (state.busy) return;
+  state.busy = true;
+  render();
+  try {
+    await action();
+  } catch (error) {
+    setError(new Error(errorText(error)));
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function login(form) {
+  const values = Object.fromEntries(new FormData(form));
+  const session = await api('/auth/login', { method: 'POST', body: values, authenticated: false });
+  clearAccountData();
+  state.session = session;
+  sessionStorage.setItem('maxops-web-session', JSON.stringify(session));
+  state.tab = 'dashboard';
+  state.selectedRequest = null;
+  await refreshCurrentData();
+  await checkHealth(false);
+  setMessage(`Вы вошли как ${session.user.displayName} (${roleName(session.user.role)})`);
+}
+
+async function logout() {
+  const refreshToken = state.session?.refreshToken;
+  try {
+    if (refreshToken) {
+      await api('/auth/logout', { method: 'POST', body: { refreshToken } });
+    }
+  } finally {
+    clearAccountData();
+    if (state.photoModalUrl) URL.revokeObjectURL(state.photoModalUrl);
+    state.photoModalUrl = null;
+    state.photoModalName = '';
+    state.session = null;
+    sessionStorage.removeItem('maxops-web-session');
+    setMessage('Вы вышли из аккаунта.');
+  }
+}
+
+async function submitRequest(form) {
+  const values = Object.fromEntries(new FormData(form));
+  const payload = {
+    tenantId: values.tenantId,
+    categoryId: values.categoryId,
+    comment: values.comment.trim() || null,
+  };
+  const previous = state.pendingRequest?.payload;
+  const samePayload = previous
+    && previous.tenantId === payload.tenantId
+    && previous.categoryId === payload.categoryId
+    && previous.comment === payload.comment;
+  if (!samePayload) {
+    state.pendingRequest = {
+      payload: { ...payload, clientRequestId: makeUuid() },
+      idempotencyKey: makeUuid(),
+    };
+  }
+  const pending = state.pendingRequest;
+  const request = await api('/requests', {
+    method: 'POST',
+    body: pending.payload,
+    headers: { 'Idempotency-Key': pending.idempotencyKey },
+  });
+  state.pendingRequest = null;
+  state.selectedRequest = await api(`/requests/${encodeURIComponent(request.id)}`);
+  await loadRequests();
+  setMessage(`Заявка создана: ${request.id}`);
+}
+
+async function assignRequest(form) {
+  const masterId = new FormData(form).get('masterId');
+  const request = state.selectedRequest;
+  await api(`/requests/${encodeURIComponent(request.id)}/assign`, {
+    method: 'POST',
+    body: { masterId, expectedVersion: request.version },
+  });
+  state.selectedRequest = await api(`/requests/${encodeURIComponent(request.id)}`);
+  await loadRequests(state.requestCursor);
+  setMessage('Заявка назначена мастеру.');
+}
+
+async function assignSelf(id) {
+  const request = state.selectedRequest;
+  await api(`/requests/${encodeURIComponent(id)}/assign`, {
+    method: 'POST',
+    body: { expectedVersion: request.version },
+  });
+  state.selectedRequest = await api(`/requests/${encodeURIComponent(id)}`);
+  await loadRequests(state.requestCursor);
+  setMessage('Заявка назначена вам.');
+}
+
+async function completeRequest(form) {
+  if (!(state.photoFile instanceof File) || !state.photoFile.size) {
+    throw new Error('Сначала выберите фото выполненной работы.');
+  }
+  const request = state.selectedRequest;
+  const body = new FormData();
+  body.append('file', state.photoFile);
+  await api(`/requests/${encodeURIComponent(request.id)}/photo-reports?expectedVersion=${request.version}`, {
+    method: 'POST',
+    body,
+  });
+  clearPhotoPreview();
+  state.selectedRequest = await api(`/requests/${encodeURIComponent(request.id)}`);
+  await loadRequests(state.requestCursor);
+  setMessage('Фотоотчёт загружен, заявка завершена.');
+}
+
+async function fetchPhoto(requestId, reportId) {
+  const path = `/requests/${encodeURIComponent(requestId)}/photo-reports/${encodeURIComponent(reportId)}/file`;
+  const send = (accessToken) => fetch(`${API_ROOT}${path}`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+    signal: AbortSignal.timeout(120_000),
+  });
+  let response = await send(state.session.accessToken);
+  if (response.status === 401 && state.session.refreshToken) {
+    const refreshedSession = await api('/auth/refresh', {
+      method: 'POST',
+      body: { refreshToken: state.session.refreshToken },
+      authenticated: false,
+    });
+    state.session = refreshedSession;
+    sessionStorage.setItem('maxops-web-session', JSON.stringify(refreshedSession));
+    response = await send(refreshedSession.accessToken);
+  }
+  if (!response.ok) {
+    const payload = await response.json().catch(() => null);
+    throw new Error(payload?.error?.message || `Не удалось скачать фото (${response.status})`);
+  }
+  return response.blob();
+}
+
+async function downloadPhoto(requestId, reportId) {
+  const blob = await fetchPhoto(requestId, reportId);
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = `photo-report-${reportId}`;
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 30_000);
+}
+
+async function viewPhoto(requestId, reportId) {
+  const blob = await fetchPhoto(requestId, reportId);
+  if (state.photoModalUrl) URL.revokeObjectURL(state.photoModalUrl);
+  state.photoModalUrl = URL.createObjectURL(blob);
+  state.photoModalName = `Фотоотчёт ${reportId}`;
+}
+
+function clearPhotoPreview() {
+  if (state.photoPreviewUrl) URL.revokeObjectURL(state.photoPreviewUrl);
+  state.photoPreviewUrl = null;
+  state.photoFile = null;
+}
+
+function clearAccountData() {
+  state.dashboard = null;
+  state.tenants = [];
+  state.categories = [];
+  state.includeInactive = false;
+  state.requests = [];
+  state.requestCursor = null;
+  state.requestNextCursor = null;
+  state.requestFilters = {};
+  state.selectedRequest = null;
+  state.pendingRequest = null;
+  clearPhotoPreview();
+}
+
+function closePhotoModal() {
+  if (state.photoModalUrl) URL.revokeObjectURL(state.photoModalUrl);
+  state.photoModalUrl = null;
+  state.photoModalName = '';
+  render();
+}
+
+async function preparePhoto(file) {
+  const supportedTypes = ['image/jpeg', 'image/png', 'image/webp'];
+  const maxBytes = 10 * 1024 * 1024;
+  const maxPixels = 40_000_000;
+  if (!supportedTypes.includes(file.type)) {
+    throw new Error('Выберите изображение в формате JPEG, PNG или WebP.');
+  }
+  if (typeof createImageBitmap !== 'function') {
+    if (file.size > maxBytes) throw new Error('Размер фото превышает 10 МБ. Выберите изображение меньшего размера.');
+    return file;
+  }
+  const bitmap = await createImageBitmap(file);
+  try {
+    const pixels = bitmap.width * bitmap.height;
+    if (file.size <= maxBytes && pixels <= maxPixels) return file;
+    const scale = Math.min(1, Math.sqrt(maxPixels / pixels), 4000 / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('Не удалось подготовить изображение на этом устройстве.');
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    for (const quality of [0.88, 0.78, 0.68, 0.58, 0.48]) {
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+      if (blob?.size <= maxBytes) {
+        const name = file.name.replace(/\.[^.]+$/, '') || 'photo-report';
+        return new File([blob], `${name}.jpg`, { type: 'image/jpeg', lastModified: Date.now() });
+      }
+    }
+    throw new Error('Не удалось уменьшить фото до 10 МБ. Выберите изображение меньшего размера.');
+  } finally {
+    bitmap.close();
+  }
+}
+
+async function toggleReference(type, id, wasActive) {
+  const endpoint = type === 'tenant' ? 'tenants' : 'categories';
+  const result = await api(`/${endpoint}/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: { isActive: wasActive !== 'true' },
+  });
+  await loadReferences();
+  setMessage(`${type === 'tenant' ? 'Магазин' : 'Категория'} ${result.isActive ? 'активирован(а)' : 'деактивирован(а)'}.`);
+}
+
+document.addEventListener('click', (event) => {
+  if (event.target.classList?.contains('photo-modal')) {
+    closePhotoModal();
+    return;
+  }
+  const tabButton = event.target.closest('[data-tab]');
+  if (tabButton) {
+    const { tab } = tabButton.dataset;
+    if (tab && tab !== state.tab) {
+      state.tab = tab;
+      state.message = null;
+      state.error = null;
+      render();
+      if (tab === 'dashboard' && hasRole('admin')) {
+        perform(async () => { state.dashboard = await api('/dashboard/summary'); });
+      } else if (tab === 'requests' && !state.requests.length) {
+        perform(loadRequests);
+      } else if (tab === 'references' && (!state.tenants.length || !state.categories.length)) {
+        perform(loadReferences);
+      }
+    }
+    return;
+  }
+  const actionButton = event.target.closest('[data-action]');
+  if (!actionButton) return;
+  const { action, id } = actionButton.dataset;
+  switch (action) {
+    case 'clear-message':
+      state.error = null;
+      state.message = null;
+      render();
+      break;
+    case 'refresh-dashboard':
+      perform(async () => { state.dashboard = await api('/dashboard/summary'); setMessage('Сводка обновлена.'); });
+      break;
+    case 'load-requests':
+      perform(async () => { await loadRequests(); setMessage('Список заявок обновлён.'); });
+      break;
+    case 'next-requests':
+      if (state.requestNextCursor) perform(() => loadRequests(state.requestNextCursor));
+      break;
+    case 'clear-request-filters':
+      state.requestFilters = {};
+      state.selectedRequest = null;
+      render();
+      perform(loadRequests);
+      break;
+    case 'open-request':
+      perform(() => loadRequest(id));
+      break;
+    case 'close-request':
+      clearPhotoPreview();
+      state.selectedRequest = null;
+      render();
+      break;
+    case 'assign-self':
+      perform(() => assignSelf(id));
+      break;
+    case 'view-photo':
+      perform(async () => { await viewPhoto(actionButton.dataset.request, actionButton.dataset.report); });
+      break;
+    case 'download-photo':
+      perform(() => downloadPhoto(actionButton.dataset.request, actionButton.dataset.report));
+      break;
+    case 'clear-photo':
+      clearPhotoPreview();
+      render();
+      break;
+    case 'close-photo':
+      closePhotoModal();
+      break;
+    case 'load-references':
+      perform(async () => { await loadReferences(); setMessage('Справочники обновлены.'); });
+      break;
+    case 'toggle-tenant':
+    case 'toggle-category':
+      perform(() => toggleReference(action === 'toggle-tenant' ? 'tenant' : 'category', id, actionButton.dataset.active));
+      break;
+    case 'logout':
+      perform(logout);
+      break;
+    case 'load-me':
+      perform(async () => {
+        const user = await api('/me');
+        state.session.user = user;
+        sessionStorage.setItem('maxops-web-session', JSON.stringify(state.session));
+        setMessage('Профиль обновлён.');
+      });
+      break;
+    default:
+      break;
+  }
+});
+
+document.addEventListener('submit', (event) => {
+  const form = event.target;
+  if (!(form instanceof HTMLFormElement)) return;
+  event.preventDefault();
+  if (form.id === 'login-form') {
+    perform(() => login(form));
+    return;
+  }
+  if (form.id === 'request-filter-form') {
+    const formData = new FormData(form);
+    const values = Object.fromEntries(formData);
+    const statuses = formData.getAll('status');
+    state.requestFilters = Object.fromEntries(
+      Object.entries(values).filter(([key, value]) => key !== 'status' && value !== ''),
+    );
+    state.requestFilters.statuses = statuses;
+    state.selectedRequest = null;
+    perform(() => loadRequests());
+    return;
+  }
+  if (form.id === 'create-request-form') {
+    perform(() => submitRequest(form));
+    return;
+  }
+  if (form.id === 'assign-form') {
+    perform(() => assignRequest(form));
+    return;
+  }
+  if (form.id === 'complete-form') {
+    perform(() => completeRequest(form));
+    return;
+  }
+  if (form.id === 'create-tenant-form') {
+    perform(async () => {
+      const values = Object.fromEntries(new FormData(form));
+      await api('/tenants', { method: 'POST', body: values });
+      await loadReferences();
+      setMessage('Магазин создан.');
+    });
+    return;
+  }
+  if (form.id === 'create-category-form') {
+    perform(async () => {
+      const values = Object.fromEntries(new FormData(form));
+      await api('/categories', { method: 'POST', body: values });
+      await loadReferences();
+      setMessage('Категория создана.');
+    });
+    return;
+  }
+  if (form.id.startsWith('update-tenant-')) {
+    const tenantId = form.id.slice('update-tenant-'.length);
+    perform(async () => {
+      const values = Object.fromEntries(new FormData(form));
+      await api(`/tenants/${encodeURIComponent(tenantId)}`, { method: 'PATCH', body: values });
+      await loadReferences();
+      setMessage('Данные магазина обновлены.');
+    });
+    return;
+  }
+  if (form.id.startsWith('update-category-')) {
+    const categoryId = form.id.slice('update-category-'.length);
+    perform(async () => {
+      const values = Object.fromEntries(new FormData(form));
+      await api(`/categories/${encodeURIComponent(categoryId)}`, { method: 'PATCH', body: values });
+      await loadReferences();
+      setMessage('Название категории обновлено.');
+    });
+    return;
+  }
+});
+
+document.addEventListener('change', (event) => {
+  if (event.target.id === 'photo-file') {
+    const [file] = event.target.files;
+    if (!file) return;
+    clearPhotoPreview();
+    state.busy = true;
+    render();
+    preparePhoto(file).then((prepared) => {
+      clearPhotoPreview();
+      state.photoFile = prepared;
+      state.photoPreviewUrl = URL.createObjectURL(prepared);
+      setMessage(`Фото подготовлено: ${displaySize(prepared.size)}.`);
+    }).catch((error) => {
+      setError(new Error(errorText(error)));
+    }).finally(() => {
+      state.busy = false;
+      render();
+    });
+    return;
+  }
+  if (event.target.id === 'include-inactive') {
+    state.includeInactive = event.target.checked;
+    perform(loadReferences);
+  }
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && state.photoModalUrl) closePhotoModal();
+});
+
+async function initialize() {
+  try {
+    render();
+    await checkHealth(false);
+    if (state.session?.accessToken) {
+      try {
+        state.session.user = await api('/me');
+        sessionStorage.setItem('maxops-web-session', JSON.stringify(state.session));
+      } catch (error) {
+        if (error.status === 401 || !state.session) {
+          state.session = null;
+          sessionStorage.removeItem('maxops-web-session');
+          setMessage('Сессия истекла или недействительна. Войдите снова.', 'info');
+        } else {
+          setError(new Error(errorText(error)));
+        }
+      }
+      if (state.session) {
+        try {
+          await refreshCurrentData();
+        } catch (error) {
+          setError(new Error(errorText(error)));
+        }
+      }
+    }
+  } catch (error) {
+    setError(new Error(`Не удалось запустить веб-панель: ${errorText(error)}`));
+  }
+  render();
+}
+
+initialize();
