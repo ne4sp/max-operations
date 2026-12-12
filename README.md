@@ -38,23 +38,27 @@ Backend также содержит роль `director` для чтения да
 
 #### Вход
 
-<!-- Вставьте скриншот входа, например: ![Вход](docs/screenshots/login.png) -->
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/088cfd65-03e9-43c5-8628-ec9d507f4ca0" />
 
 #### Панель главного администратора
 
-<!-- Вставьте скриншот сводки или списка заявок администратора. -->
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/9793b084-43fd-49b1-8c0a-67bd45ae756c" />
+
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/1dc269a4-d5cc-4712-bb38-ac3269997f00" />
+
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/0c6ece5f-412a-49fb-a827-b2b7dc0067e1" />
 
 #### Создание и история заявок магазина
 
-<!-- Вставьте скриншот создания заявки или истории магазина. -->
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/8e9003ff-32c0-4679-8da1-2df8937c1d16" />
+
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/a5a20140-c4e4-4986-81a4-f7461b936552" />
 
 #### Рабочее место исполнителя
 
-<!-- Вставьте скриншот доступных, текущих или завершённых задач. -->
-
-#### Детали заявки, фотографии и комментарии
-
-<!-- Вставьте скриншот карточки заявки с фотоотчётом и историей. -->
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/6aa03da7-5574-40a8-8299-85c5b2042ef5" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/cb0dd1f7-f39e-4bcf-929f-fb58f9401b77" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/feef05dd-3051-415c-82f9-7805a9d9d40d" />
 
 ## Запуск на сервере
 
