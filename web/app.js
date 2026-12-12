@@ -27,9 +27,9 @@ const NAV_ITEMS = {
     { id: 'account', label: 'Профиль', icon: '⚙' },
   ],
   master: [
-    { id: 'dashboard', label: 'Главная', icon: '▦' },
-    { id: 'requests', label: 'Мои задачи', icon: '◷' },
-    { id: 'account', label: 'Профиль', icon: '⚙' },
+    { id: 'master-available', label: 'Доступные', icon: '◷' },
+    { id: 'master-current', label: 'Текущие', icon: '↗' },
+    { id: 'master-history', label: 'История', icon: '✓' },
   ],
 };
 let refreshInProgress;
@@ -259,7 +259,8 @@ function render() {
           <div class="page-heading"><h1>${escapeHtml(shellTitle())}</h1><p>Заявки на обслуживание</p></div>
           <div class="topbar-right">
             <div class="service-status"><span class="connection-dot ${state.connection === 'online' ? 'online' : state.connection === 'offline' ? 'offline' : ''}" aria-hidden="true"></span>${state.connection === 'online' ? 'Сервис доступен' : state.connection === 'offline' ? 'Нет соединения' : 'Подключение…'}</div>
-            <button class="button secondary small" type="button" data-action="open-api-settings">Настроить API</button>
+            ${user?.role !== 'master' ? '<button class="button secondary small" type="button" data-action="open-api-settings">Настроить API</button>' : ''}
+            ${user?.role === 'master' ? '<button class="button secondary small" type="button" data-action="logout">Выйти</button>' : ''}
             <div class="account-chip" title="${escapeHtml(roleName(user?.role))}">
               <span class="account-avatar">${escapeHtml(avatar)}</span>
               <span class="account-name">${escapeHtml(accountLabel)}</span>
@@ -340,6 +341,7 @@ function renderView() {
   if (!NAV_ITEMS[currentUser()?.role]) {
     return '<div class="notice error">Для этой учётной записи веб-доступ не настроен. Обратитесь к главному администратору.</div>';
   }
+  if (hasRole('master')) return renderMasterTasks();
   switch (state.tab) {
     case 'requests': return renderRequests();
     case 'references': return renderReferences();
@@ -394,6 +396,102 @@ function renderDashboard() {
     <section class="card">
       <div class="card-title"><div><h3>Последние заявки</h3><p>Пять последних обращений во всей организации</p></div><button class="button ghost small" type="button" data-tab="requests">Все заявки →</button></div>
       ${renderRequestTable(data.latestRequests || [])}
+    </section>
+  `;
+}
+
+function renderMasterTasks() {
+  if (state.selectedRequest) return renderMasterTaskDetail(state.selectedRequest);
+
+  const views = {
+    'master-available': {
+      title: 'Доступные задачи',
+      description: 'Возьмите задачу, которую готовы выполнить.',
+      empty: 'Сейчас доступных задач нет.',
+    },
+    'master-current': {
+      title: 'Текущие задачи',
+      description: 'Задачи, которые вы взяли в работу.',
+      empty: 'У вас пока нет задач в работе.',
+    },
+    'master-history': {
+      title: 'История задач',
+      description: 'Завершённые вами задачи.',
+      empty: 'Завершённых задач пока нет.',
+    },
+  };
+  const view = views[state.tab] || views['master-available'];
+  return `
+    <div class="page-tools">
+      <div><h2>${view.title}</h2><p>${view.description}</p></div>
+      <button class="button secondary" type="button" data-action="refresh-master-tasks" ${state.busy ? 'disabled' : ''}>Обновить</button>
+    </div>
+    ${renderMasterTaskList(state.requests, state.tab, view.empty)}
+    ${state.requestNextCursor ? '<div class="form-actions"><button class="button secondary" type="button" data-action="next-requests">Показать ещё</button></div>' : ''}
+  `;
+}
+
+function renderMasterTaskList(items, tab, emptyMessage) {
+  if (!items.length) {
+    const message = state.busy ? 'Загружаем задачи…' : emptyMessage;
+    return `<section class="card master-empty"><div class="empty-icon">◷</div><strong>${message}</strong></section>`;
+  }
+  return `<div class="master-task-list">${items.map((item) => renderMasterTaskCard(item, tab)).join('')}</div>`;
+}
+
+function renderMasterTaskCard(request, tab) {
+  const dateLabel = tab === 'master-history' ? 'Завершена' : 'Создана';
+  const date = tab === 'master-history' ? request.completedAt : request.createdAt;
+  const detailsButton = `<button class="button secondary" type="button" data-action="open-master-task" data-id="${escapeHtml(request.id)}">${tab === 'master-current' ? 'Открыть задачу' : 'Подробнее'}</button>`;
+  return `
+    <article class="card master-task-card">
+      <div class="master-task-header">
+        <div><span class="status status-${escapeHtml(request.status)}">${escapeHtml(STATUS_NAMES[request.status] || request.status)}</span><h3>${escapeHtml(request.categoryName)}</h3></div>
+        <time>${dateLabel}: ${escapeHtml(displayDate(date))}</time>
+      </div>
+      <p class="master-task-location">${escapeHtml(request.tenantName)} · этаж ${escapeHtml(request.floorSnapshot || '—')}</p>
+      ${request.comment ? `<p class="master-task-comment">${escapeHtml(request.comment)}</p>` : ''}
+      <div class="master-task-actions">
+        ${tab === 'master-available'
+          ? `<button class="button" type="button" data-action="assign-self" data-id="${escapeHtml(request.id)}" data-version="${escapeHtml(request.version)}" ${state.busy ? 'disabled' : ''}>Взять задачу</button>${detailsButton}`
+          : detailsButton}
+      </div>
+    </article>
+  `;
+}
+
+function renderMasterTaskDetail(request) {
+  const canTake = request.status === 'new';
+  const canComplete = request.status === 'in_progress';
+  return `
+    <section class="card master-task-detail">
+      <div class="card-title">
+        <div><h2>${escapeHtml(request.categoryName)}</h2><p>${escapeHtml(request.tenantName)} · этаж ${escapeHtml(request.floorSnapshot || '—')}</p></div>
+        <button class="button secondary small" type="button" data-action="close-request">К списку</button>
+      </div>
+      <div class="master-task-facts">
+        ${requestStatus(request.status)}
+        <span>Создана ${escapeHtml(displayDate(request.createdAt))}</span>
+        ${request.completedAt ? `<span>Завершена ${escapeHtml(displayDate(request.completedAt))}</span>` : ''}
+      </div>
+      ${request.comment ? `<p class="master-task-comment">${escapeHtml(request.comment)}</p>` : '<p class="muted">Описание не указано.</p>'}
+      ${canTake ? `<div class="master-task-actions"><button class="button" type="button" data-action="assign-self" data-id="${escapeHtml(request.id)}" data-version="${escapeHtml(request.version)}" ${state.busy ? 'disabled' : ''}>Взять задачу</button></div>` : ''}
+      ${canComplete ? `
+        <form id="complete-form" class="form-stack master-complete-form">
+          <div class="field"><label for="photo-file">Фото выполненной работы</label><input id="photo-file" name="file" type="file" accept="image/*" capture="environment"><span class="form-note">Добавьте фотоотчёт, чтобы завершить задачу.</span></div>
+          ${state.photoPreviewUrl ? `<div class="upload-preview"><img src="${escapeHtml(state.photoPreviewUrl)}" alt="Предварительный просмотр фотоотчёта"><div><strong>${escapeHtml(state.photoFile?.name || 'Фотоотчёт')}</strong><span>${escapeHtml(displaySize(state.photoFile?.size || 0))}</span></div><button class="button secondary small" type="button" data-action="clear-photo">Убрать фото</button></div>` : ''}
+          <div class="form-actions"><button class="button" type="submit" ${state.busy || !state.photoFile ? 'disabled' : ''}>Завершить задачу</button></div>
+        </form>` : ''}
+      ${request.photoReports?.length ? `
+        <section class="master-reports">
+          <h3>Фотоотчёт</h3>
+          <div class="master-report-list">${request.photoReports.map((photo) => `
+            <div class="master-report">
+              <span>${escapeHtml(displayDate(photo.createdAt))}</span>
+              <button class="button secondary small" type="button" data-action="view-photo" data-request="${escapeHtml(request.id)}" data-report="${escapeHtml(photo.id)}">Просмотреть</button>
+              <button class="button secondary small" type="button" data-action="download-photo" data-request="${escapeHtml(request.id)}" data-report="${escapeHtml(photo.id)}">Скачать</button>
+            </div>`).join('')}</div>
+        </section>` : ''}
     </section>
   `;
 }
@@ -660,12 +758,32 @@ async function loadRequests(cursor = '') {
   state.requestCursor = cursor;
 }
 
+async function loadMasterRequests(tab = state.tab, cursor = '') {
+  const user = currentUser();
+  const status = {
+    'master-available': 'new',
+    'master-current': 'in_progress',
+    'master-history': 'done',
+  }[tab];
+  if (!user || user.role !== 'master' || !status) {
+    throw new Error('Не удалось определить список задач исполнителя.');
+  }
+  const params = new URLSearchParams({ limit: '30' });
+  params.set('status', status);
+  if (tab !== 'master-available') params.set('assignedTo', user.id);
+  if (cursor) params.set('cursor', cursor);
+  const result = await api(`/requests?${params}`);
+  state.requests = cursor ? [...state.requests, ...(result.items || [])] : result.items || [];
+  state.requestNextCursor = result.nextCursor;
+  state.requestCursor = cursor;
+}
+
 async function loadRequest(id) {
   clearPhotoPreview();
-  state.tab = 'requests';
+  if (!hasRole('master')) state.tab = 'requests';
   state.selectedRequest = await api(`/requests/${encodeURIComponent(id)}`);
   requestAnimationFrame(() => {
-    document.querySelector('#request-detail')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    document.querySelector('#request-detail, .master-task-detail')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
 }
 
@@ -676,8 +794,13 @@ async function refreshCurrentData() {
   if (user.role === 'admin') {
     tasks.push(api('/dashboard/summary').then((value) => { state.dashboard = value; }));
   }
-  tasks.push(loadReferences());
-  tasks.push(loadRequests());
+  if (user.role === 'master') {
+    state.tab = 'master-available';
+    tasks.push(loadMasterRequests('master-available'));
+  } else {
+    tasks.push(loadReferences());
+    tasks.push(loadRequests());
+  }
   const results = await Promise.allSettled(tasks);
   const failed = results.find((result) => result.status === 'rejected');
   if (failed) throw failed.reason;
@@ -703,7 +826,7 @@ async function login(form) {
   clearAccountData();
   state.session = session;
   sessionStorage.setItem('maxops-web-session', JSON.stringify(session));
-  state.tab = 'dashboard';
+  state.tab = session.user.role === 'master' ? 'master-available' : 'dashboard';
   state.selectedRequest = null;
   await refreshCurrentData();
   await checkHealth(false);
@@ -769,15 +892,15 @@ async function assignRequest(form) {
   setMessage('Заявка назначена мастеру.');
 }
 
-async function assignSelf(id) {
-  const request = state.selectedRequest;
+async function assignSelf(id, expectedVersion) {
   await api(`/requests/${encodeURIComponent(id)}/assign`, {
     method: 'POST',
-    body: { expectedVersion: request.version },
+    body: { expectedVersion },
   });
-  state.selectedRequest = await api(`/requests/${encodeURIComponent(id)}`);
-  await loadRequests(state.requestCursor);
-  setMessage('Заявка назначена вам.');
+  state.selectedRequest = null;
+  state.tab = 'master-current';
+  await loadMasterRequests('master-current');
+  setMessage('Задача добавлена в текущие.');
 }
 
 async function completeRequest(form) {
@@ -792,9 +915,16 @@ async function completeRequest(form) {
     body,
   });
   clearPhotoPreview();
-  state.selectedRequest = await api(`/requests/${encodeURIComponent(request.id)}`);
-  await loadRequests(state.requestCursor);
-  setMessage('Фотоотчёт загружен, заявка завершена.');
+  if (hasRole('master')) {
+    state.selectedRequest = null;
+    state.tab = 'master-history';
+    await loadMasterRequests('master-history');
+    setMessage('Задача завершена и добавлена в историю.');
+  } else {
+    state.selectedRequest = await api(`/requests/${encodeURIComponent(request.id)}`);
+    await loadRequests(state.requestCursor);
+    setMessage('Фотоотчёт загружен, заявка завершена.');
+  }
 }
 
 async function fetchPhoto(requestId, reportId) {
@@ -929,8 +1059,17 @@ document.addEventListener('click', (event) => {
       state.tab = tab;
       state.message = null;
       state.error = null;
+      state.selectedRequest = null;
+      clearPhotoPreview();
+      if (hasRole('master')) {
+        state.requests = [];
+        state.requestNextCursor = null;
+        state.requestCursor = null;
+      }
       render();
-      if (tab === 'dashboard' && hasRole('admin')) {
+      if (hasRole('master')) {
+        perform(() => loadMasterRequests(tab));
+      } else if (tab === 'dashboard' && hasRole('admin')) {
         perform(async () => { state.dashboard = await api('/dashboard/summary'); });
       } else if (tab === 'requests' && !state.requests.length) {
         perform(loadRequests);
@@ -961,11 +1100,18 @@ document.addEventListener('click', (event) => {
     case 'refresh-dashboard':
       perform(async () => { state.dashboard = await api('/dashboard/summary'); setMessage('Сводка обновлена.'); });
       break;
+    case 'refresh-master-tasks':
+      perform(async () => { await loadMasterRequests(state.tab); setMessage('Список обновлён.'); });
+      break;
     case 'load-requests':
       perform(async () => { await loadRequests(); setMessage('Список заявок обновлён.'); });
       break;
     case 'next-requests':
-      if (state.requestNextCursor) perform(() => loadRequests(state.requestNextCursor));
+      if (state.requestNextCursor) {
+        perform(() => hasRole('master')
+          ? loadMasterRequests(state.tab, state.requestNextCursor)
+          : loadRequests(state.requestNextCursor));
+      }
       break;
     case 'clear-request-filters':
       state.requestFilters = {};
@@ -976,13 +1122,16 @@ document.addEventListener('click', (event) => {
     case 'open-request':
       perform(() => loadRequest(id));
       break;
+    case 'open-master-task':
+      perform(() => loadRequest(id));
+      break;
     case 'close-request':
       clearPhotoPreview();
       state.selectedRequest = null;
       render();
       break;
     case 'assign-self':
-      perform(() => assignSelf(id));
+      perform(() => assignSelf(id, Number(actionButton.dataset.version)));
       break;
     case 'view-photo':
       perform(async () => { await viewPhoto(actionButton.dataset.request, actionButton.dataset.report); });

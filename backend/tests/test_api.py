@@ -220,6 +220,34 @@ async def test_request_lifecycle_photo_report_and_dashboard(
         assert [item["id"] for item in changes.json()["items"]] == [request["id"]]
         assert changes.json()["nextCursor"]
 
+        master_profile = await client.get(
+            "/api/v1/me",
+            headers=authorization(master_tokens["accessToken"]),
+        )
+        assigned_request_payload = {
+            "tenantId": str(ids["shop_id"]),
+            "categoryId": str(ids["category_id"]),
+            "comment": "Назначение администратором",
+            "clientRequestId": str(uuid4()),
+        }
+        assigned_request = await client.post(
+            "/api/v1/requests",
+            headers={
+                **authorization(tenant_tokens["accessToken"]),
+                "Idempotency-Key": assigned_request_payload["clientRequestId"],
+            },
+            json=assigned_request_payload,
+        )
+        assert assigned_request.status_code == 201
+        assigned_by_admin = await client.post(
+            f"/api/v1/requests/{assigned_request.json()['id']}/assign",
+            headers=authorization(admin_tokens["accessToken"]),
+            json={"masterId": master_profile.json()["id"], "expectedVersion": 1},
+        )
+        assert assigned_by_admin.status_code == 200, assigned_by_admin.text
+        assert assigned_by_admin.json()["assignedTo"] == master_profile.json()["id"]
+        assert assigned_by_admin.json()["status"] == "in_progress"
+
         deactivated = await client.patch(
             f"/api/v1/categories/{ids['category_id']}",
             headers=authorization(admin_tokens["accessToken"]),

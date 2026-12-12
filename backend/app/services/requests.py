@@ -28,7 +28,7 @@ def get_request(
         )
     )
     if for_update:
-        statement = statement.with_for_update()
+        statement = statement.with_for_update(of=Request)
     request = db.execute(statement).unique().scalar_one_or_none()
     if request is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Request not found")
