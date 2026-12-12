@@ -34,8 +34,6 @@ Backend также содержит роль `director` для чтения да
 
 ### Скриншоты
 
-Добавьте изображения в эти блоки или замените комментарии ссылками на файлы:
-
 #### Вход
 
 <img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/088cfd65-03e9-43c5-8628-ec9d507f4ca0" />
