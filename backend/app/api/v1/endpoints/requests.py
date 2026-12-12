@@ -1,5 +1,6 @@
 import base64
 import binascii
+import logging
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -9,6 +10,7 @@ from fastapi import (
     APIRouter,
     Depends,
     File,
+    Form,
     Header,
     HTTPException,
     Query,
@@ -37,6 +39,7 @@ from app.models import (
 )
 from app.schemas.requests import (
     AssignRequest,
+    ReopenRequest,
     RequestCreate,
     RequestDetailRead,
     RequestPage,
@@ -45,6 +48,7 @@ from app.schemas.requests import (
 from app.services.requests import get_request
 
 router = APIRouter(prefix="/requests")
+logger = logging.getLogger(__name__)
 
 
 def _encode_cursor(created_at: datetime, request_id: UUID) -> str:
@@ -70,8 +74,9 @@ def _request_query(user: User):
         .options(
             joinedload(Request.tenant),
             joinedload(Request.category),
+            joinedload(Request.assigned_user),
             selectinload(Request.photo_reports),
-            selectinload(Request.events),
+            selectinload(Request.events).joinedload(RequestEvent.actor_user),
         )
         .where(Request.organization_id == user.organization_id)
     )
@@ -151,7 +156,10 @@ def create_request(
         RequestEvent(
             event_type="request.created",
             actor_id=user.id,
-            details={"status": RequestStatus.NEW.value},
+            details={
+                "status": RequestStatus.NEW.value,
+                **({"comment": normalized_comment} if normalized_comment else {}),
+            },
         )
     )
     db.add(request)
@@ -238,6 +246,7 @@ def delete_request(
 ) -> Response:
     request = db.scalar(
         select(Request)
+        .options(selectinload(Request.photo_reports))
         .where(
             Request.id == request_id,
             Request.organization_id == user.organization_id,
@@ -252,9 +261,57 @@ def delete_request(
             status_code=409,
             detail="Only new, unassigned requests can be deleted",
         )
+    photo_storage_keys = [
+        key
+        for report in request.photo_reports
+        for key in (report.storage_key, _thumbnail_storage_key(report.storage_key))
+    ]
     db.delete(request)
     db.commit()
+    upload_root = Path(get_settings().upload_dir).resolve()
+    for storage_key in photo_storage_keys:
+        file_path = (upload_root / storage_key).resolve()
+        if not file_path.is_relative_to(upload_root):
+            logger.error("Skipped request photo outside upload directory: %s", storage_key)
+            continue
+        try:
+            file_path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Could not remove photo for deleted request: %s", storage_key)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/{request_id}/reopen", response_model=RequestDetailRead)
+def reopen_request(
+    request_id: UUID,
+    payload: ReopenRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles(Role.TENANT)),
+) -> Request:
+    request = get_request(db, request_id, user, for_update=True)
+    if request.status != RequestStatus.DONE:
+        raise HTTPException(status_code=409, detail="Only completed requests can be reopened")
+    if request.assigned_to is None:
+        raise HTTPException(
+            status_code=409,
+            detail="This request has no assigned master and cannot be reopened",
+        )
+    comment = payload.comment.strip()
+    if not comment:
+        raise HTTPException(status_code=422, detail="A comment is required to reopen a request")
+
+    request.status = RequestStatus.IN_PROGRESS
+    request.completed_at = None
+    request.version += 1
+    request.events.append(
+        RequestEvent(
+            event_type="request.reopened",
+            actor_id=user.id,
+            details={"comment": comment},
+        )
+    )
+    db.commit()
+    return get_request(db, request.id, user)
 
 
 @router.post("/{request_id}/assign", response_model=RequestRead)
@@ -383,13 +440,129 @@ def _create_thumbnail(source_path: Path, thumbnail_path: Path) -> None:
         image.save(thumbnail_path, format="WEBP", quality=72, method=6)
 
 
+def _selected_uploads(
+    file: UploadFile | None,
+    files: list[UploadFile] | None,
+) -> list[UploadFile]:
+    uploads = list(files or [])
+    if file is not None:
+        uploads.insert(0, file)
+    if not uploads:
+        raise HTTPException(status_code=422, detail="Select at least one photo")
+    if len(uploads) > 3:
+        raise HTTPException(status_code=422, detail="You can upload at most 3 photos at once")
+    return uploads
+
+
+def _remove_photo_files(paths: list[Path]) -> None:
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Could not remove a partially saved photo: %s", path)
+
+
+def _store_photo_reports(
+    request: Request,
+    user: User,
+    uploads: list[UploadFile],
+) -> tuple[list[PhotoReport], list[Path]]:
+    settings = get_settings()
+    upload_root = Path(settings.upload_dir).resolve()
+    prepared: list[tuple[PhotoReport, bytes, bytes, Path, Path]] = []
+
+    for upload in uploads:
+        data = upload.file.read(settings.max_upload_size_bytes + 1)
+        if len(data) > settings.max_upload_size_bytes:
+            raise HTTPException(status_code=413, detail="Image exceeds the maximum upload size")
+        full_image, thumbnail = _process_image(data)
+        report_id = uuid4()
+        storage_key = f"{user.organization_id}/{request.id}/{report_id}.webp"
+        upload_path = upload_root / storage_key
+        thumbnail_path = upload_root / _thumbnail_storage_key(storage_key)
+        prepared.append(
+            (
+                PhotoReport(
+                    id=report_id,
+                    request_id=request.id,
+                    uploaded_by=user.id,
+                    storage_key=storage_key,
+                    content_type="image/webp",
+                    size_bytes=len(full_image),
+                ),
+                full_image,
+                thumbnail,
+                upload_path,
+                thumbnail_path,
+            )
+        )
+
+    saved_paths: list[Path] = []
+    try:
+        for _, full_image, thumbnail, upload_path, thumbnail_path in prepared:
+            upload_path.parent.mkdir(parents=True, exist_ok=True)
+            saved_paths.extend((upload_path, thumbnail_path))
+            upload_path.write_bytes(full_image)
+            thumbnail_path.write_bytes(thumbnail)
+    except OSError:
+        _remove_photo_files(saved_paths)
+        raise
+
+    reports = [item[0] for item in prepared]
+    request.photo_reports.extend(reports)
+    return reports, saved_paths
+
+
+def _commit_photo_changes(db: Session, saved_paths: list[Path]) -> None:
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        _remove_photo_files(saved_paths)
+        raise
+
+
+@router.post("/{request_id}/photos", response_model=RequestRead)
+def add_request_photos(
+    request_id: UUID,
+    file: UploadFile | None = File(default=None),
+    files: list[UploadFile] | None = File(default=None),
+    expected_version: int | None = Query(default=None, alias="expectedVersion", ge=1),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles(Role.TENANT)),
+) -> Request:
+    request = get_request(db, request_id, user, for_update=True)
+    if request.status == RequestStatus.DONE:
+        raise HTTPException(status_code=409, detail="Completed requests cannot receive new photos")
+    if expected_version is not None and expected_version != request.version:
+        raise HTTPException(status_code=409, detail="Request version conflict")
+
+    reports, saved_paths = _store_photo_reports(
+        request,
+        user,
+        _selected_uploads(file, files),
+    )
+    request.version += 1
+    request.events.append(
+        RequestEvent(
+            event_type="request.photos_added",
+            actor_id=user.id,
+            details={"photoIds": [str(report.id) for report in reports]},
+        )
+    )
+    _commit_photo_changes(db, saved_paths)
+    return get_request(db, request.id, user)
+
+
 @router.post(
     "/{request_id}/photo-reports",
     response_model=RequestRead,
 )
 def complete_request(
     request_id: UUID,
-    file: UploadFile = File(...),
+    file: UploadFile | None = File(default=None),
+    files: list[UploadFile] | None = File(default=None),
+    comment: str | None = Form(default=None, max_length=4000),
     expected_version: int | None = Query(default=None, alias="expectedVersion", ge=1),
     db: Session = Depends(get_db),
     user: User = Depends(require_roles(Role.MASTER, Role.ADMIN)),
@@ -402,44 +575,26 @@ def complete_request(
     if user.role == Role.MASTER and request.assigned_to != user.id:
         raise HTTPException(status_code=403, detail="Request is assigned to another master")
 
-    settings = get_settings()
-    data = file.file.read(settings.max_upload_size_bytes + 1)
-    if len(data) > settings.max_upload_size_bytes:
-        raise HTTPException(status_code=413, detail="Image exceeds the maximum upload size")
-    full_image, thumbnail = _process_image(data)
-
-    report_id = uuid4()
-    storage_key = f"{user.organization_id}/{request.id}/{report_id}.webp"
-    upload_root = Path(settings.upload_dir).resolve()
-    upload_path = upload_root / storage_key
-    thumbnail_storage_key = _thumbnail_storage_key(storage_key)
-    thumbnail_path = upload_root / thumbnail_storage_key
-    upload_path.parent.mkdir(parents=True, exist_ok=True)
-
-    try:
-        upload_path.write_bytes(full_image)
-        thumbnail_path.write_bytes(thumbnail)
-        request.photo_reports.append(
-            PhotoReport(
-                id=report_id,
-                uploaded_by=user.id,
-                storage_key=storage_key,
-                content_type="image/webp",
-                size_bytes=len(full_image),
-            )
+    reports, saved_paths = _store_photo_reports(
+        request,
+        user,
+        _selected_uploads(file, files),
+    )
+    normalized_comment = comment.strip() if comment else None
+    event_details = {"photoIds": [str(report.id) for report in reports]}
+    if normalized_comment:
+        event_details["comment"] = normalized_comment
+    request.status = RequestStatus.DONE
+    request.completed_at = utc_now()
+    request.version += 1
+    request.events.append(
+        RequestEvent(
+            event_type="request.completed",
+            actor_id=user.id,
+            details=event_details,
         )
-        request.status = RequestStatus.DONE
-        request.completed_at = utc_now()
-        request.version += 1
-        request.events.append(
-            RequestEvent(event_type="request.completed", actor_id=user.id, details={})
-        )
-        db.commit()
-    except (OSError, SQLAlchemyError):
-        db.rollback()
-        upload_path.unlink(missing_ok=True)
-        thumbnail_path.unlink(missing_ok=True)
-        raise
+    )
+    _commit_photo_changes(db, saved_paths)
     return get_request(db, request.id, user)
 
 

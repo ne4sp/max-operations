@@ -4,7 +4,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
-from app.models import Request, Role, User
+from app.models import Request, RequestEvent, Role, User
 
 
 def get_request(
@@ -19,8 +19,9 @@ def get_request(
         .options(
             joinedload(Request.tenant),
             joinedload(Request.category),
+            joinedload(Request.assigned_user),
             selectinload(Request.photo_reports),
-            selectinload(Request.events),
+            selectinload(Request.events).joinedload(RequestEvent.actor_user),
         )
         .where(
             Request.id == request_id,

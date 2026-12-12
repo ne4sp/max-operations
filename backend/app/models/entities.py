@@ -158,6 +158,7 @@ class Request(Base):
 
     tenant: Mapped[Tenant] = relationship()
     category: Mapped[Category] = relationship()
+    assigned_user: Mapped[User | None] = relationship(foreign_keys=[assigned_to])
     photo_reports: Mapped[list["PhotoReport"]] = relationship(
         back_populates="request", cascade="all, delete-orphan"
     )
@@ -175,6 +176,10 @@ class Request(Base):
     def category_name(self) -> str:
         return self.category.name
 
+    @property
+    def assigned_to_name(self) -> str | None:
+        return self.assigned_user.display_name if self.assigned_user else None
+
 
 class RequestEvent(Base):
     __tablename__ = "request_events"
@@ -191,6 +196,11 @@ class RequestEvent(Base):
     details: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
 
     request: Mapped[Request] = relationship(back_populates="events")
+    actor_user: Mapped[User] = relationship(foreign_keys=[actor_id])
+
+    @property
+    def actor_name(self) -> str:
+        return self.actor_user.display_name
 
 
 class PhotoReport(Base):

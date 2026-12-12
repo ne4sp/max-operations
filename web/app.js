@@ -12,7 +12,9 @@ const STATUS_NAMES = {
 const EVENT_NAMES = {
   'request.created': 'Заявка создана',
   'request.assigned': 'Заявка назначена',
+  'request.photos_added': 'Добавлены фотографии',
   'request.completed': 'Заявка завершена',
+  'request.reopened': 'Заявка возвращена в работу',
 };
 const NAV_ITEMS = {
   admin: [
@@ -63,8 +65,10 @@ const state = {
   requestFilters: {},
   selectedRequest: null,
   pendingRequest: null,
-  photoFile: null,
-  photoPreviewUrl: null,
+  requestPhotoFiles: [],
+  requestPhotoPreviewUrls: [],
+  completionPhotoFiles: [],
+  completionPhotoPreviewUrls: [],
   photoModalUrl: null,
   photoModalName: '',
   photoThumbnails: {},
@@ -451,18 +455,20 @@ function renderMasterTaskDetail(request) {
         ${request.completedAt ? `<span>Завершена ${escapeHtml(displayDate(request.completedAt))}</span>` : ''}
       </div>
       ${request.comment ? `<p class="master-task-comment">${escapeHtml(request.comment)}</p>` : '<p class="muted">Описание не указано.</p>'}
+      <section><h3>Комментарии</h3>${renderCommentHistory(request)}</section>
+      ${request.photoReports?.length ? `
+        <section class="master-reports">
+          <h3>Фотографии к заявке</h3>
+          ${renderPhotoReports(request)}
+        </section>` : ''}
       ${canTake ? `<div class="master-task-actions"><button class="button" type="button" data-action="assign-self" data-id="${escapeHtml(request.id)}" data-version="${escapeHtml(request.version)}" ${state.busy ? 'disabled' : ''}>Взять задачу</button></div>` : ''}
       ${canComplete ? `
         <form id="complete-form" class="form-stack master-complete-form">
-          <div class="field"><label for="photo-file">Фото выполненной работы</label><input id="photo-file" name="file" type="file" accept="image/*" capture="environment"><span class="form-note">Добавьте фотоотчёт, чтобы завершить задачу.</span></div>
-          ${state.photoPreviewUrl ? `<div class="upload-preview"><img src="${escapeHtml(state.photoPreviewUrl)}" alt="Предварительный просмотр фотоотчёта"><div><strong>${escapeHtml(state.photoFile?.name || 'Фотоотчёт')}</strong><span>${escapeHtml(displaySize(state.photoFile?.size || 0))}</span></div><button class="button secondary small" type="button" data-action="clear-photo">Убрать фото</button></div>` : ''}
-          <div class="form-actions"><button class="button" type="submit" ${state.busy || !state.photoFile ? 'disabled' : ''}>Завершить задачу</button></div>
+          <div class="field"><span class="field-label">Фото выполненной работы</span>${renderPhotoPicker('completion-photo-files')}<span class="form-note">Выберите до 3 фотографий. Можно оставить комментарий.</span></div>
+          ${renderSelectedPhotos(state.completionPhotoFiles, state.completionPhotoPreviewUrls, 'completion')}
+          <div class="field"><label for="completion-comment">Комментарий</label><textarea id="completion-comment" name="comment" maxlength="4000" placeholder="Что было сделано?"></textarea></div>
+          <div class="form-actions"><button class="button" type="submit" ${state.busy || !state.completionPhotoFiles.length ? 'disabled' : ''}>Завершить задачу</button></div>
         </form>` : ''}
-      ${request.photoReports?.length ? `
-        <section class="master-reports">
-          <h3>Фотоотчёт</h3>
-          ${renderPhotoReports(request)}
-        </section>` : ''}
     </section>
   `;
 }
@@ -507,6 +513,7 @@ function renderTenantRequestCard(request) {
         <time>${escapeHtml(displayDate(request.createdAt))}</time>
       </div>
       ${request.comment ? `<p>${escapeHtml(request.comment)}</p>` : ''}
+      ${request.assignedToName ? `<p class="tenant-assignee">Исполнитель: ${escapeHtml(request.assignedToName)}</p>` : ''}
       <div class="tenant-request-actions">
         <button class="button secondary" type="button" data-action="open-tenant-request" data-id="${escapeHtml(request.id)}">Подробнее</button>
         ${canDelete ? `<button class="button danger" type="button" data-action="delete-request" data-id="${escapeHtml(request.id)}">Удалить</button>` : ''}
@@ -517,6 +524,8 @@ function renderTenantRequestCard(request) {
 
 function renderTenantRequestDetail(request) {
   const canDelete = request.status === 'new' && !request.assignedTo;
+  const canAttachPhotos = request.status !== 'done';
+  const comments = renderCommentHistory(request);
   return `
     <section class="card tenant-request-detail" id="request-detail">
       <div class="card-title">
@@ -524,12 +533,60 @@ function renderTenantRequestDetail(request) {
         <button class="button secondary small" type="button" data-action="close-request">К истории</button>
       </div>
       <div class="tenant-request-description">${escapeHtml(request.comment || 'Описание не указано.')}</div>
-      ${request.photoReports?.length ? `<section><h3>Фотоотчёт</h3>${renderPhotoReports(request)}</section>` : ''}
+      ${request.assignedToName ? `<div class="tenant-assignee">Исполнитель: <strong>${escapeHtml(request.assignedToName)}</strong></div>` : ''}
+      <section><h3>Комментарии</h3>${comments}</section>
+      ${request.photoReports?.length ? `<section><h3>Фотографии (${request.photoReports.length})</h3>${renderPhotoReports(request)}</section>` : ''}
+      ${canAttachPhotos ? `
+        <form id="request-photos-form" class="form-stack">
+          <div class="field"><span class="field-label">Добавить фотографии</span>${renderPhotoPicker('request-photo-files')}<span class="form-note">До 3 фотографий за раз.</span></div>
+          ${renderSelectedPhotos(state.requestPhotoFiles, state.requestPhotoPreviewUrls, 'request')}
+          <div class="form-actions"><button class="button secondary" type="submit" ${state.busy || !state.requestPhotoFiles.length ? 'disabled' : ''}>Добавить фото</button></div>
+        </form>` : ''}
+      ${request.status === 'done' ? `
+        <form id="reopen-request-form" class="form-stack">
+          <div class="field"><label for="reopen-comment">Почему нужно продолжить работу?</label><textarea id="reopen-comment" name="comment" maxlength="4000" required placeholder="Оставьте комментарий для исполнителя"></textarea></div>
+          <div class="form-actions"><button class="button" type="submit" ${state.busy ? 'disabled' : ''}>Открыть задачу повторно</button></div>
+        </form>` : ''}
       <div class="tenant-request-actions">
         ${canDelete ? `<button class="button danger" type="button" data-action="delete-request" data-id="${escapeHtml(request.id)}">Удалить заявку</button>` : ''}
       </div>
     </section>
   `;
+}
+
+function renderCommentHistory(request) {
+  const comments = (request.events || []).flatMap((event) => {
+    const text = event.details?.comment
+      || (event.eventType === 'request.created' ? request.comment : null);
+    return text ? [{ event, text }] : [];
+  });
+  if (!comments.length) return '<p class="muted">Комментариев пока нет.</p>';
+  return `<div class="comment-history">${comments.map(({ event, text }) => `
+    <article class="comment-entry">
+      <div class="comment-entry-meta"><strong>${escapeHtml(event.actorName || 'Пользователь')}</strong><time>${escapeHtml(displayDate(event.occurredAt))}</time></div>
+      <p>${escapeHtml(text)}</p>
+    </article>
+  `).join('')}</div>`;
+}
+
+function renderPhotoPicker(id) {
+  return `
+    <label class="photo-file-picker" for="${escapeHtml(id)}">
+      <input id="${escapeHtml(id)}" class="photo-file-input" type="file" accept="image/jpeg,image/png,image/webp" multiple>
+      <span class="photo-file-button"><span aria-hidden="true">＋</span> Выбрать фотографии</span>
+    </label>
+  `;
+}
+
+function renderSelectedPhotos(files, previewUrls, kind) {
+  if (!files.length) return '';
+  return `<div class="upload-preview-list">${files.map((file, index) => `
+    <div class="upload-preview">
+      <img src="${escapeHtml(previewUrls[index])}" alt="Предварительный просмотр ${escapeHtml(file.name)}">
+      <div><strong>${escapeHtml(file.name)}</strong><span>${escapeHtml(displaySize(file.size))}</span></div>
+      <button class="button secondary small" type="button" data-action="remove-${kind}-photo" data-index="${index}">Убрать</button>
+    </div>
+  `).join('')}</div>`;
 }
 
 function renderPhotoReports(request) {
@@ -607,6 +664,8 @@ function renderCreateRequest() {
       <form id="create-request-form" class="form-stack">
         <div class="field"><label for="create-category">Категория</label><select id="create-category" name="categoryId" required>${categoryOptions(pending?.payload.categoryId || '')}</select></div>
         <div class="field"><label for="create-comment">Что случилось?</label><textarea id="create-comment" name="comment" maxlength="4000" placeholder="Коротко опишите проблему">${escapeHtml(pending?.payload.comment || '')}</textarea></div>
+        <div class="field"><span class="field-label">Фото для исполнителя</span>${renderPhotoPicker('create-photo-files')}<span class="form-note">Можно приложить до 3 фотографий.</span></div>
+        ${renderSelectedPhotos(state.requestPhotoFiles, state.requestPhotoPreviewUrls, 'request')}
         <div class="form-actions"><button class="button" type="submit" ${state.busy ? 'disabled' : ''}>${pending ? 'Повторить отправку' : 'Отправить заявку'}</button>
           ${pending ? '<span class="form-note">Повторная отправка использует тот же запрос.</span>' : ''}</div>
       </form>
@@ -656,7 +715,7 @@ function renderRequestDetail(request) {
             ${detailItem('Создана', displayDate(request.createdAt))}
             ${detailItem('Завершена', displayDate(request.completedAt))}
             ${detailItem('ID автора', request.createdBy)}
-            ${detailItem('ID исполнителя', request.assignedTo)}
+            ${detailItem('Исполнитель', request.assignedToName || 'Не назначен')}
           </div>
           <div class="notice info">${escapeHtml(request.comment || 'Комментарий не указан')}</div>
           ${canMasterSelfAssign ? `<div class="form-actions"><button class="button" type="button" data-action="assign-self" data-id="${escapeHtml(request.id)}">Назначить себе</button><span class="form-note">Версия ${escapeHtml(request.version)} отправится для защиты от конфликта.</span></div>` : ''}
@@ -667,9 +726,10 @@ function renderRequestDetail(request) {
             </form>` : ''}
           ${canComplete ? `
             <form id="complete-form" class="form-stack">
-              <div class="field"><label for="photo-file">Фото выполненной работы</label><input id="photo-file" name="file" type="file" accept="image/*" capture="environment"><span class="form-note">JPEG, PNG или WebP, не более 10 МБ. Можно сделать снимок или выбрать его из галереи.</span></div>
-              ${state.photoPreviewUrl ? `<div class="upload-preview"><img src="${escapeHtml(state.photoPreviewUrl)}" alt="Предварительный просмотр фотоотчёта"><div><strong>${escapeHtml(state.photoFile?.name || 'Фотоотчёт')}</strong><span>${escapeHtml(displaySize(state.photoFile?.size || 0))}</span></div><button class="button secondary small" type="button" data-action="clear-photo">Убрать фото</button></div>` : ''}
-              <div class="form-actions"><button class="button" type="submit" ${state.busy || !state.photoFile ? 'disabled' : ''}>Загрузить фото и завершить</button><span class="form-note">Заявка будет завершена после успешной загрузки.</span></div>
+              <div class="field"><span class="field-label">Фото выполненной работы</span>${renderPhotoPicker('completion-photo-files')}<span class="form-note">Выберите до 3 фотографий.</span></div>
+              ${renderSelectedPhotos(state.completionPhotoFiles, state.completionPhotoPreviewUrls, 'completion')}
+              <div class="field"><label for="completion-comment-admin">Комментарий к выполнению</label><textarea id="completion-comment-admin" name="comment" maxlength="4000" placeholder="Что было сделано?"></textarea></div>
+              <div class="form-actions"><button class="button" type="submit" ${state.busy || !state.completionPhotoFiles.length ? 'disabled' : ''}>Загрузить фото и завершить</button><span class="form-note">Заявка будет завершена после успешной загрузки.</span></div>
             </form>` : ''}
         </div>
         <div class="form-stack">
@@ -852,6 +912,7 @@ async function loadMasterRequests(tab = state.tab, cursor = '') {
 }
 
 async function loadRequest(id) {
+  clearRequestPhotoPreview();
   clearPhotoPreview();
   clearPhotoThumbnails();
   if (hasRole('tenant')) state.tab = 'tenant-history';
@@ -960,10 +1021,59 @@ async function submitRequest(form) {
     headers: { 'Idempotency-Key': pending.idempotencyKey },
   });
   state.pendingRequest = null;
+  const selectedPhotos = [...state.requestPhotoFiles];
+  if (selectedPhotos.length) {
+    try {
+      await uploadRequestPhotos(request, selectedPhotos);
+      clearRequestPhotoPreview();
+    } catch (error) {
+      state.tab = 'tenant-history';
+      state.selectedRequest = await api(`/requests/${encodeURIComponent(request.id)}`);
+      void preloadPhotoThumbnails(state.selectedRequest);
+      await loadRequests();
+      throw new Error(`Заявка создана, но фото не загружены: ${errorText(error)}. Повторите загрузку в карточке заявки.`);
+    }
+  }
   state.selectedRequest = null;
   state.tab = 'tenant-history';
   await loadRequests();
   setMessage(`Заявка создана: ${request.id}`);
+}
+
+async function uploadRequestPhotos(request, files) {
+  const body = new FormData();
+  files.forEach((file) => body.append('files', file));
+  await api(`/requests/${encodeURIComponent(request.id)}/photos?expectedVersion=${request.version}`, {
+    method: 'POST',
+    body,
+  });
+}
+
+async function addRequestPhotos(form) {
+  const request = state.selectedRequest;
+  if (!request || !state.requestPhotoFiles.length) {
+    throw new Error('Сначала выберите фотографии.');
+  }
+  await uploadRequestPhotos(request, state.requestPhotoFiles);
+  clearRequestPhotoPreview();
+  state.selectedRequest = await api(`/requests/${encodeURIComponent(request.id)}`);
+  void preloadPhotoThumbnails(state.selectedRequest);
+  await loadRequests(state.requestCursor);
+  setMessage('Фотографии добавлены к заявке.');
+}
+
+async function reopenRequest(form) {
+  const request = state.selectedRequest;
+  if (!request) throw new Error('Заявка не выбрана.');
+  const comment = new FormData(form).get('comment');
+  await api(`/requests/${encodeURIComponent(request.id)}/reopen`, {
+    method: 'POST',
+    body: { comment },
+  });
+  state.selectedRequest = await api(`/requests/${encodeURIComponent(request.id)}`);
+  void preloadPhotoThumbnails(state.selectedRequest);
+  await loadRequests(state.requestCursor);
+  setMessage('Заявка возвращена в работу и назначена прежнему исполнителю.');
 }
 
 async function assignRequest(form) {
@@ -991,12 +1101,14 @@ async function assignSelf(id, expectedVersion) {
 }
 
 async function completeRequest(form) {
-  if (!(state.photoFile instanceof File) || !state.photoFile.size) {
-    throw new Error('Сначала выберите фото выполненной работы.');
+  if (!state.completionPhotoFiles.length) {
+    throw new Error('Выберите от 1 до 3 фотографий выполненной работы.');
   }
   const request = state.selectedRequest;
   const body = new FormData();
-  body.append('file', state.photoFile);
+  state.completionPhotoFiles.forEach((file) => body.append('files', file));
+  const comment = new FormData(form).get('comment');
+  if (typeof comment === 'string' && comment.trim()) body.append('comment', comment.trim());
   await api(`/requests/${encodeURIComponent(request.id)}/photo-reports?expectedVersion=${request.version}`, {
     method: 'POST',
     body,
@@ -1004,6 +1116,7 @@ async function completeRequest(form) {
   clearPhotoPreview();
   if (hasRole('master')) {
     state.selectedRequest = null;
+    clearPhotoThumbnails();
     state.tab = 'master-history';
     await loadMasterRequests('master-history');
     setMessage('Задача завершена и добавлена в историю.');
@@ -1090,9 +1203,24 @@ async function deleteTenantRequest(requestId) {
 }
 
 function clearPhotoPreview() {
-  if (state.photoPreviewUrl) URL.revokeObjectURL(state.photoPreviewUrl);
-  state.photoPreviewUrl = null;
-  state.photoFile = null;
+  state.completionPhotoPreviewUrls.forEach((url) => URL.revokeObjectURL(url));
+  state.completionPhotoPreviewUrls = [];
+  state.completionPhotoFiles = [];
+}
+
+function clearRequestPhotoPreview() {
+  state.requestPhotoPreviewUrls.forEach((url) => URL.revokeObjectURL(url));
+  state.requestPhotoPreviewUrls = [];
+  state.requestPhotoFiles = [];
+}
+
+function removeSelectedPhoto(kind, index) {
+  const isRequestPhoto = kind === 'request';
+  const files = isRequestPhoto ? state.requestPhotoFiles : state.completionPhotoFiles;
+  const previews = isRequestPhoto ? state.requestPhotoPreviewUrls : state.completionPhotoPreviewUrls;
+  const [previewUrl] = previews.splice(index, 1);
+  files.splice(index, 1);
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
 }
 
 function clearPhotoThumbnails() {
@@ -1114,6 +1242,7 @@ function clearAccountData() {
   state.selectedRequest = null;
   state.pendingRequest = null;
   clearPhotoPreview();
+  clearRequestPhotoPreview();
   clearPhotoThumbnails();
   state.photoRetentionDays = 7;
 }
@@ -1196,6 +1325,7 @@ document.addEventListener('click', (event) => {
       state.tab = tab;
       state.message = null;
       state.error = null;
+      if (state.selectedRequest) clearRequestPhotoPreview();
       state.selectedRequest = null;
       clearPhotoPreview();
       clearPhotoThumbnails();
@@ -1270,6 +1400,7 @@ document.addEventListener('click', (event) => {
       break;
     case 'close-request':
       clearPhotoPreview();
+      clearRequestPhotoPreview();
       state.selectedRequest = null;
       clearPhotoThumbnails();
       render();
@@ -1288,8 +1419,12 @@ document.addEventListener('click', (event) => {
     case 'download-photo':
       perform(() => downloadPhoto(actionButton.dataset.request, actionButton.dataset.report));
       break;
-    case 'clear-photo':
-      clearPhotoPreview();
+    case 'remove-request-photo':
+      removeSelectedPhoto('request', Number(actionButton.dataset.index));
+      render();
+      break;
+    case 'remove-completion-photo':
+      removeSelectedPhoto('completion', Number(actionButton.dataset.index));
       render();
       break;
     case 'close-photo':
@@ -1354,6 +1489,14 @@ document.addEventListener('submit', (event) => {
     perform(() => completeRequest(form));
     return;
   }
+  if (form.id === 'request-photos-form') {
+    perform(() => addRequestPhotos(form));
+    return;
+  }
+  if (form.id === 'reopen-request-form') {
+    perform(() => reopenRequest(form));
+    return;
+  }
   if (form.id === 'photo-retention-form') {
     perform(async () => {
       const values = Object.fromEntries(new FormData(form));
@@ -1407,17 +1550,30 @@ document.addEventListener('submit', (event) => {
 });
 
 document.addEventListener('change', (event) => {
-  if (event.target.id === 'photo-file') {
-    const [file] = event.target.files;
-    if (!file) return;
-    clearPhotoPreview();
+  const photoInputIds = ['create-photo-files', 'request-photo-files', 'completion-photo-files'];
+  if (photoInputIds.includes(event.target.id)) {
+    const files = Array.from(event.target.files || []);
+    const isCompletion = event.target.id === 'completion-photo-files';
+    if (files.length > 3) {
+      setError(new Error('Можно выбрать не более 3 фотографий.'));
+      render();
+      return;
+    }
+    if (!files.length) return;
+    if (isCompletion) clearPhotoPreview();
+    else clearRequestPhotoPreview();
     state.busy = true;
     render();
-    preparePhoto(file).then((prepared) => {
-      clearPhotoPreview();
-      state.photoFile = prepared;
-      state.photoPreviewUrl = URL.createObjectURL(prepared);
-      setMessage(`Фото подготовлено: ${displaySize(prepared.size)}.`);
+    Promise.all(files.map(preparePhoto)).then((prepared) => {
+      if (isCompletion) {
+        state.completionPhotoFiles = prepared;
+        state.completionPhotoPreviewUrls = prepared.map((file) => URL.createObjectURL(file));
+      } else {
+        state.requestPhotoFiles = prepared;
+        state.requestPhotoPreviewUrls = prepared.map((file) => URL.createObjectURL(file));
+      }
+      const totalSize = prepared.reduce((sum, file) => sum + file.size, 0);
+      setMessage(`Подготовлено фотографий: ${prepared.length} (${displaySize(totalSize)}).`);
     }).catch((error) => {
       setError(new Error(errorText(error)));
     }).finally(() => {

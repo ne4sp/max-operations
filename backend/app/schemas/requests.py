@@ -19,10 +19,15 @@ class AssignRequest(APIModel):
     expected_version: int | None = Field(default=None, ge=1)
 
 
+class ReopenRequest(APIModel):
+    comment: str = Field(min_length=1, max_length=4000)
+
+
 class RequestEventRead(APIModel):
     id: UUID
     event_type: str
     actor_id: UUID
+    actor_name: str
     occurred_at: datetime
     details: dict
 
@@ -49,6 +54,7 @@ class RequestRead(APIModel):
     status: RequestStatus
     created_by: UUID
     assigned_to: UUID | None
+    assigned_to_name: str | None
     created_at: datetime
     updated_at: datetime
     completed_at: datetime | None

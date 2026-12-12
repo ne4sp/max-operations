@@ -1,10 +1,12 @@
 from io import BytesIO
+from pathlib import Path
 from uuid import uuid4
 
 import httpx
 import pytest
 from PIL import Image
 
+from app.core.config import get_settings
 from app.main import app
 
 
@@ -302,11 +304,24 @@ async def test_request_lifecycle_photo_report_and_dashboard(
             json=deletable_payload,
         )
         assert deletable.status_code == 201
+        attached_to_deleted = await client.post(
+            f"/api/v1/requests/{deletable.json()['id']}/photos",
+            headers=authorization(tenant_tokens["accessToken"]),
+            files={"file": ("request.jpg", image_buffer.getvalue(), "image/jpeg")},
+        )
+        assert attached_to_deleted.status_code == 200
+        photo_directory = (
+            Path(get_settings().upload_dir)
+            / str(ids["organization_id"])
+            / deletable.json()["id"]
+        )
+        assert len(list(photo_directory.glob("*.webp"))) == 2
         deleted = await client.delete(
             f"/api/v1/requests/{deletable.json()['id']}",
             headers=authorization(tenant_tokens["accessToken"]),
         )
         assert deleted.status_code == 204
+        assert not list(photo_directory.glob("*.webp"))
         missing_after_delete = await client.get(
             f"/api/v1/requests/{deletable.json()['id']}",
             headers=authorization(tenant_tokens["accessToken"]),
@@ -327,3 +342,124 @@ async def test_request_lifecycle_photo_report_and_dashboard(
         assert {category["name"] for category in active_categories.json()} == {
             "Электрика"
         }
+
+
+@pytest.mark.anyio
+async def test_tenant_can_attach_photos_and_reopen_completed_request(
+    api_context: dict[str, object],
+) -> None:
+    ids = api_context["ids"]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        tenant_tokens = await login(client, "tenant")
+        master_tokens = await login(client, "master")
+        request_payload = {
+            "tenantId": str(ids["shop_id"]),
+            "categoryId": str(ids["category_id"]),
+            "comment": "Не работает освещение",
+            "clientRequestId": str(uuid4()),
+        }
+        created = await client.post(
+            "/api/v1/requests",
+            headers={
+                **authorization(tenant_tokens["accessToken"]),
+                "Idempotency-Key": request_payload["clientRequestId"],
+            },
+            json=request_payload,
+        )
+        assert created.status_code == 201
+        request_id = created.json()["id"]
+
+        image_buffer = BytesIO()
+        Image.new("RGB", (4, 4), color="blue").save(image_buffer, format="JPEG")
+        image = image_buffer.getvalue()
+        too_many_photos = await client.post(
+            f"/api/v1/requests/{request_id}/photos",
+            headers=authorization(tenant_tokens["accessToken"]),
+            files=[
+                ("files", (f"photo-{index}.jpg", image, "image/jpeg"))
+                for index in range(4)
+            ],
+        )
+        assert too_many_photos.status_code == 422
+        photo_files = [
+            ("files", ("front.jpg", image, "image/jpeg")),
+            ("files", ("detail.jpg", image, "image/jpeg")),
+        ]
+        attached = await client.post(
+            f"/api/v1/requests/{request_id}/photos",
+            headers=authorization(tenant_tokens["accessToken"]),
+            params={"expectedVersion": 1},
+            files=photo_files,
+        )
+        assert attached.status_code == 200, attached.text
+        assert len(attached.json()["photoReports"]) == 2
+        assert attached.json()["version"] == 2
+
+        assigned = await client.post(
+            f"/api/v1/requests/{request_id}/assign",
+            headers=authorization(master_tokens["accessToken"]),
+            json={"expectedVersion": 2},
+        )
+        assert assigned.status_code == 200, assigned.text
+        assert assigned.json()["assignedToName"] == "Master"
+        assert len(assigned.json()["photoReports"]) == 2
+
+        completion_files = [
+            ("files", ("work-1.jpg", image, "image/jpeg")),
+            ("files", ("work-2.jpg", image, "image/jpeg")),
+            ("files", ("work-3.jpg", image, "image/jpeg")),
+        ]
+        completed = await client.post(
+            f"/api/v1/requests/{request_id}/photo-reports",
+            headers=authorization(master_tokens["accessToken"]),
+            params={"expectedVersion": 3},
+            data={"comment": "Заменил лампы, проверил питание."},
+            files=completion_files,
+        )
+        assert completed.status_code == 200, completed.text
+        assert completed.json()["status"] == "done"
+        assert len(completed.json()["photoReports"]) == 5
+
+        reopened = await client.post(
+            f"/api/v1/requests/{request_id}/reopen",
+            headers=authorization(tenant_tokens["accessToken"]),
+            json={"comment": "Свет снова не работает, проверьте соединение."},
+        )
+        assert reopened.status_code == 200, reopened.text
+        assert reopened.json()["status"] == "in_progress"
+        assert reopened.json()["assignedToName"] == "Master"
+        assert reopened.json()["completedAt"] is None
+
+        second_completion = await client.post(
+            f"/api/v1/requests/{request_id}/photo-reports",
+            headers=authorization(master_tokens["accessToken"]),
+            params={"expectedVersion": reopened.json()["version"]},
+            data={"comment": "Исправил соединение."},
+            files={"file": ("work-again.jpg", image, "image/jpeg")},
+        )
+        assert second_completion.status_code == 200, second_completion.text
+        assert len(second_completion.json()["photoReports"]) == 6
+        assert second_completion.json()["assignedToName"] == "Master"
+
+        detail = await client.get(
+            f"/api/v1/requests/{request_id}",
+            headers=authorization(tenant_tokens["accessToken"]),
+        )
+        assert detail.status_code == 200
+        events = detail.json()["events"]
+        assert [event["eventType"] for event in events] == [
+            "request.created",
+            "request.photos_added",
+            "request.assigned",
+            "request.completed",
+            "request.reopened",
+            "request.completed",
+        ]
+        assert events[0]["details"]["comment"] == "Не работает освещение"
+        assert events[3]["details"]["comment"] == "Заменил лампы, проверил питание."
+        assert events[4]["details"]["comment"] == "Свет снова не работает, проверьте соединение."
+        assert events[5]["details"]["comment"] == "Исправил соединение."
+        assert all(event["actorName"] for event in events)
