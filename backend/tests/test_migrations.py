@@ -34,6 +34,9 @@ def test_all_migrations_apply_to_a_fresh_database(
         assert "idempotency_key" in {
             column["name"] for column in inspector.get_columns("requests")
         }
+        assert "photo_retention_days" in {
+            column["name"] for column in inspector.get_columns("organizations")
+        }
     finally:
         engine.dispose()
         get_settings.cache_clear()

@@ -6,6 +6,7 @@ from typing import Any
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     DateTime,
     Enum,
     ForeignKey,
@@ -48,10 +49,17 @@ request_status_type = Enum(
 
 class Organization(Base):
     __tablename__ = "organizations"
+    __table_args__ = (
+        CheckConstraint(
+            "photo_retention_days IN (7, 30, 90, 365)",
+            name="ck_organizations_photo_retention_days",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(160), unique=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    photo_retention_days: Mapped[int] = mapped_column(Integer, default=7, server_default="7")
 
 
 class Tenant(Base):
@@ -208,6 +216,10 @@ class PhotoReport(Base):
             f"/api/v1/requests/{self.request_id}"
             f"/photo-reports/{self.id}/file"
         )
+
+    @property
+    def thumbnail_url(self) -> str:
+        return f"{self.file_url}?thumbnail=true"
 
 
 class RefreshToken(Base):

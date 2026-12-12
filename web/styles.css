@@ -131,8 +131,21 @@ a { color: inherit; }
 .photo-item { overflow: hidden; border: 1px solid var(--line); border-radius: 10px; background: #f6f8f7; }
 .photo-preview { display: grid; width: 100%; aspect-ratio: 4 / 3; place-items: center; border: 0; color: var(--green-dark); background: linear-gradient(135deg, #e6f0eb, #f8faf9); font-size: 11px; font-weight: 700; }
 .photo-preview img { width: 100%; height: 100%; object-fit: cover; }
+.photo-preview span { padding: 8px; text-align: center; }
 .photo-meta { padding: 8px; color: var(--muted); font-size: 10px; }
 .photo-item .button { margin: 0 8px 8px; }
+.tenant-request-list { display: grid; gap: 12px; }
+.tenant-request-card { display: grid; gap: 12px; padding: 16px; }
+.tenant-request-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.tenant-request-heading h3 { margin: 0 0 8px; font-size: 15px; }
+.tenant-request-heading time { color: var(--muted); font-size: 11px; text-align: right; }
+.tenant-request-card > p, .tenant-request-description { margin: 0; color: #536168; font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tenant-request-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.tenant-request-detail { display: grid; gap: 16px; }
+.tenant-request-detail h2 { margin: 0; font-size: 17px; }
+.tenant-request-detail h3 { margin: 0 0 10px; font-size: 13px; }
+.retention-settings { max-width: 620px; }
+.retention-settings select { max-width: 100%; }
 .upload-preview { display: flex; max-width: 520px; align-items: center; gap: 12px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: #f8faf9; }
 .upload-preview img { width: 84px; height: 68px; flex: 0 0 auto; border-radius: 7px; object-fit: cover; }
 .upload-preview strong, .upload-preview span { display: block; overflow-wrap: anywhere; font-size: 11px; }
@@ -229,6 +242,9 @@ a { color: inherit; }
   .detail-grid { grid-template-columns: minmax(0, 1fr); }
   .page-tools { align-items: flex-start; flex-direction: column; }
   .tool-actions { width: 100%; }
+  .tenant-request-heading { flex-direction: column; }
+  .tenant-request-heading time { text-align: left; }
+  .tenant-request-actions .button { flex: 1 1 auto; }
 }
 @media (max-width: 440px) {
   .account-chip .account-name { display: none; }

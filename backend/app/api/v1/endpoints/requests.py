@@ -15,11 +15,11 @@ from fastapi import (
     UploadFile,
     status,
 )
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload, selectinload
-from starlette.responses import FileResponse
+from starlette.responses import FileResponse, Response
 
 from app.api.deps import get_current_user, require_roles
 from app.core.config import get_settings
@@ -230,6 +230,33 @@ def read_request(
     return get_request(db, request_id, user)
 
 
+@router.delete("/{request_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_request(
+    request_id: UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles(Role.TENANT)),
+) -> Response:
+    request = db.scalar(
+        select(Request)
+        .where(
+            Request.id == request_id,
+            Request.organization_id == user.organization_id,
+            Request.tenant_id == user.tenant_id,
+        )
+        .with_for_update(of=Request)
+    )
+    if request is None:
+        raise HTTPException(status_code=404, detail="Request not found")
+    if request.status != RequestStatus.NEW or request.assigned_to is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Only new, unassigned requests can be deleted",
+        )
+    db.delete(request)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.post("/{request_id}/assign", response_model=RequestRead)
 def assign_request(
     request_id: UUID,
@@ -276,26 +303,84 @@ def assign_request(
     return get_request(db, request.id, user)
 
 
-def _validate_image(data: bytes) -> tuple[str, str]:
+MAX_STORED_IMAGE_BYTES = 600 * 1024
+MAX_IMAGE_DIMENSION = 1920
+THUMBNAIL_MAX_DIMENSION = 320
+
+
+def _encode_full_image(image: Image.Image) -> bytes:
+    for max_dimension in (MAX_IMAGE_DIMENSION, 1600, 1280, 1024, 800):
+        candidate = image.copy()
+        candidate.thumbnail(
+            (max_dimension, max_dimension),
+            Image.Resampling.LANCZOS,
+        )
+        encoded = b""
+        for quality in (82, 74, 66, 58, 50, 42):
+            output = BytesIO()
+            candidate.save(output, format="WEBP", quality=quality, method=6)
+            encoded = output.getvalue()
+            if len(encoded) <= MAX_STORED_IMAGE_BYTES:
+                return encoded
+    return encoded
+
+
+def _encode_thumbnail(image: Image.Image) -> bytes:
+    thumbnail = image.copy()
+    thumbnail.thumbnail(
+        (THUMBNAIL_MAX_DIMENSION, THUMBNAIL_MAX_DIMENSION),
+        Image.Resampling.LANCZOS,
+    )
+    output = BytesIO()
+    thumbnail.save(output, format="WEBP", quality=72, method=6)
+    return output.getvalue()
+
+
+def _process_image(data: bytes) -> tuple[bytes, bytes]:
     try:
-        image = Image.open(BytesIO(data))
-        image_format = image.format
-        if image.width * image.height > 40_000_000:
-            raise HTTPException(status_code=413, detail="Image dimensions are too large")
-        image.verify()
+        with Image.open(BytesIO(data)) as original:
+            image_format = original.format
+            width, height = original.size
+            if width * height > 40_000_000:
+                raise HTTPException(status_code=413, detail="Image dimensions are too large")
+            original.verify()
     except HTTPException:
         raise
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as error:
         raise HTTPException(status_code=422, detail="The uploaded file is not a valid image") from error
 
-    formats = {
-        "JPEG": ("image/jpeg", ".jpg"),
-        "PNG": ("image/png", ".png"),
-        "WEBP": ("image/webp", ".webp"),
-    }
-    if image_format not in formats:
+    if image_format not in {"JPEG", "PNG", "WEBP"}:
         raise HTTPException(status_code=415, detail="Only JPEG, PNG and WebP images are supported")
-    return formats[image_format]
+
+    try:
+        with Image.open(BytesIO(data)) as decoded:
+            oriented = ImageOps.exif_transpose(decoded)
+            oriented.load()
+            image = oriented.convert("RGBA" if "A" in oriented.getbands() else "RGB")
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as error:
+        raise HTTPException(status_code=422, detail="The uploaded file is not a valid image") from error
+
+    return _encode_full_image(image), _encode_thumbnail(image)
+
+
+def _thumbnail_storage_key(storage_key: str) -> str:
+    path = Path(storage_key)
+    return str(path.with_name(f"{path.stem}.thumb.webp"))
+
+
+def _create_thumbnail(source_path: Path, thumbnail_path: Path) -> None:
+    with Image.open(source_path) as source:
+        oriented = ImageOps.exif_transpose(source)
+        image = oriented.convert(
+            "RGBA" if "A" in oriented.getbands() else "RGB"
+        )
+        if image.width * image.height > 40_000_000:
+            raise OSError("Stored photo dimensions are too large")
+        image.thumbnail(
+            (THUMBNAIL_MAX_DIMENSION, THUMBNAIL_MAX_DIMENSION),
+            Image.Resampling.LANCZOS,
+        )
+        image.save(thumbnail_path, format="WEBP", quality=72, method=6)
 
 
 @router.post(
@@ -321,34 +406,39 @@ def complete_request(
     data = file.file.read(settings.max_upload_size_bytes + 1)
     if len(data) > settings.max_upload_size_bytes:
         raise HTTPException(status_code=413, detail="Image exceeds the maximum upload size")
-    content_type, suffix = _validate_image(data)
+    full_image, thumbnail = _process_image(data)
 
     report_id = uuid4()
-    storage_key = f"{user.organization_id}/{request.id}/{report_id}{suffix}"
-    upload_path = Path(settings.upload_dir).resolve() / storage_key
+    storage_key = f"{user.organization_id}/{request.id}/{report_id}.webp"
+    upload_root = Path(settings.upload_dir).resolve()
+    upload_path = upload_root / storage_key
+    thumbnail_storage_key = _thumbnail_storage_key(storage_key)
+    thumbnail_path = upload_root / thumbnail_storage_key
     upload_path.parent.mkdir(parents=True, exist_ok=True)
-    upload_path.write_bytes(data)
 
-    request.photo_reports.append(
-        PhotoReport(
-            id=report_id,
-            uploaded_by=user.id,
-            storage_key=storage_key,
-            content_type=content_type,
-            size_bytes=len(data),
-        )
-    )
-    request.status = RequestStatus.DONE
-    request.completed_at = utc_now()
-    request.version += 1
-    request.events.append(
-        RequestEvent(event_type="request.completed", actor_id=user.id, details={})
-    )
     try:
+        upload_path.write_bytes(full_image)
+        thumbnail_path.write_bytes(thumbnail)
+        request.photo_reports.append(
+            PhotoReport(
+                id=report_id,
+                uploaded_by=user.id,
+                storage_key=storage_key,
+                content_type="image/webp",
+                size_bytes=len(full_image),
+            )
+        )
+        request.status = RequestStatus.DONE
+        request.completed_at = utc_now()
+        request.version += 1
+        request.events.append(
+            RequestEvent(event_type="request.completed", actor_id=user.id, details={})
+        )
         db.commit()
-    except SQLAlchemyError:
+    except (OSError, SQLAlchemyError):
         db.rollback()
         upload_path.unlink(missing_ok=True)
+        thumbnail_path.unlink(missing_ok=True)
         raise
     return get_request(db, request.id, user)
 
@@ -357,6 +447,7 @@ def complete_request(
 def read_photo_report(
     request_id: UUID,
     report_id: UUID,
+    thumbnail: bool = Query(default=False),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> FileResponse:
@@ -364,9 +455,24 @@ def read_photo_report(
     report = next((item for item in request.photo_reports if item.id == report_id), None)
     if report is None:
         raise HTTPException(status_code=404, detail="Photo report not found")
-    file_path = (Path(get_settings().upload_dir).resolve() / report.storage_key).resolve()
-    if not file_path.is_relative_to(Path(get_settings().upload_dir).resolve()):
+    upload_root = Path(get_settings().upload_dir).resolve()
+    file_path = (upload_root / report.storage_key).resolve()
+    if not file_path.is_relative_to(upload_root):
         raise HTTPException(status_code=404, detail="Photo report not found")
     if not file_path.is_file():
         raise HTTPException(status_code=404, detail="Photo report file is missing")
-    return FileResponse(file_path, media_type=report.content_type)
+    if not thumbnail:
+        return FileResponse(file_path, media_type=report.content_type)
+
+    thumbnail_path = (upload_root / _thumbnail_storage_key(report.storage_key)).resolve()
+    if not thumbnail_path.is_relative_to(upload_root):
+        raise HTTPException(status_code=404, detail="Photo report not found")
+    if not thumbnail_path.is_file():
+        try:
+            _create_thumbnail(file_path, thumbnail_path)
+        except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as error:
+            raise HTTPException(
+                status_code=500,
+                detail="Photo thumbnail could not be generated",
+            ) from error
+    return FileResponse(thumbnail_path, media_type="image/webp")

@@ -1,13 +1,41 @@
+import asyncio
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.v1.router import api_router
 from app.core.config import get_settings
+from app.services.photo_retention import cleanup_expired_photo_reports
 
 logger = logging.getLogger(__name__)
+PHOTO_RETENTION_INTERVAL_SECONDS = 60 * 60
+
+
+async def _photo_retention_worker() -> None:
+    while True:
+        try:
+            deleted_count = await asyncio.to_thread(cleanup_expired_photo_reports)
+            if deleted_count:
+                logger.info("Removed %s expired photo reports", deleted_count)
+        except (OSError, SQLAlchemyError):
+            logger.exception("Photo retention cleanup failed")
+        await asyncio.sleep(PHOTO_RETENTION_INTERVAL_SECONDS)
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
+    worker = asyncio.create_task(_photo_retention_worker())
+    try:
+        yield
+    finally:
+        worker.cancel()
+        with suppress(asyncio.CancelledError):
+            await worker
 
 
 def _error_code(status_code: int) -> str:
@@ -25,7 +53,11 @@ def _error_code(status_code: int) -> str:
 
 def create_app() -> FastAPI:
     settings = get_settings()
-    application = FastAPI(title=settings.app_name, version="0.1.0")
+    application = FastAPI(
+        title=settings.app_name,
+        version="0.1.0",
+        lifespan=_lifespan,
+    )
     application.include_router(api_router, prefix="/api/v1")
 
     @application.exception_handler(HTTPException)

@@ -84,6 +84,30 @@ async def test_request_lifecycle_photo_report_and_dashboard(
         master_tokens = await login(client, "master")
         director_tokens = await login(client, "director")
         admin_tokens = await login(client, "admin")
+        retention = await client.get(
+            "/api/v1/settings/photo-retention",
+            headers=authorization(admin_tokens["accessToken"]),
+        )
+        assert retention.status_code == 200
+        assert retention.json()["photoRetentionDays"] == 7
+        denied_retention = await client.get(
+            "/api/v1/settings/photo-retention",
+            headers=authorization(tenant_tokens["accessToken"]),
+        )
+        assert denied_retention.status_code == 403
+        updated_retention = await client.patch(
+            "/api/v1/settings/photo-retention",
+            headers=authorization(admin_tokens["accessToken"]),
+            json={"photoRetentionDays": 30},
+        )
+        assert updated_retention.status_code == 200
+        assert updated_retention.json()["photoRetentionDays"] == 30
+        invalid_retention = await client.patch(
+            "/api/v1/settings/photo-retention",
+            headers=authorization(admin_tokens["accessToken"]),
+            json={"photoRetentionDays": 14},
+        )
+        assert invalid_retention.status_code == 422
         tenant_profile = await client.get(
             "/api/v1/me",
             headers=authorization(tenant_tokens["accessToken"]),
@@ -164,6 +188,11 @@ async def test_request_lifecycle_photo_report_and_dashboard(
         )
         assert assigned.status_code == 200
         assert assigned.json()["status"] == "in_progress"
+        cannot_delete_assigned = await client.delete(
+            f"/api/v1/requests/{request['id']}",
+            headers=authorization(tenant_tokens["accessToken"]),
+        )
+        assert cannot_delete_assigned.status_code == 409
 
         image_buffer = BytesIO()
         Image.new("RGB", (4, 4), color="red").save(image_buffer, format="JPEG")
@@ -179,13 +208,23 @@ async def test_request_lifecycle_photo_report_and_dashboard(
         assert len(final_request["photoReports"]) == 1
 
         photo = final_request["photoReports"][0]
+        assert photo["contentType"] == "image/webp"
+        assert photo["sizeBytes"] < len(image_buffer.getvalue())
         downloaded = await client.get(
             photo["fileUrl"],
             headers=authorization(master_tokens["accessToken"]),
         )
         assert downloaded.status_code == 200
-        assert downloaded.headers["content-type"] == "image/jpeg"
-        assert downloaded.content == image_buffer.getvalue()
+        assert downloaded.headers["content-type"] == "image/webp"
+        with Image.open(BytesIO(downloaded.content)) as full_image:
+            assert full_image.format == "WEBP"
+            assert full_image.size == (4, 4)
+        thumbnail = await client.get(
+            photo["thumbnailUrl"],
+            headers=authorization(master_tokens["accessToken"]),
+        )
+        assert thumbnail.status_code == 200
+        assert thumbnail.headers["content-type"] == "image/webp"
 
         summary = await client.get(
             "/api/v1/dashboard/summary",
@@ -247,6 +286,32 @@ async def test_request_lifecycle_photo_report_and_dashboard(
         assert assigned_by_admin.status_code == 200, assigned_by_admin.text
         assert assigned_by_admin.json()["assignedTo"] == master_profile.json()["id"]
         assert assigned_by_admin.json()["status"] == "in_progress"
+
+        deletable_payload = {
+            "tenantId": str(ids["shop_id"]),
+            "categoryId": str(ids["category_id"]),
+            "comment": "Ошибочная заявка",
+            "clientRequestId": str(uuid4()),
+        }
+        deletable = await client.post(
+            "/api/v1/requests",
+            headers={
+                **authorization(tenant_tokens["accessToken"]),
+                "Idempotency-Key": deletable_payload["clientRequestId"],
+            },
+            json=deletable_payload,
+        )
+        assert deletable.status_code == 201
+        deleted = await client.delete(
+            f"/api/v1/requests/{deletable.json()['id']}",
+            headers=authorization(tenant_tokens["accessToken"]),
+        )
+        assert deleted.status_code == 204
+        missing_after_delete = await client.get(
+            f"/api/v1/requests/{deletable.json()['id']}",
+            headers=authorization(tenant_tokens["accessToken"]),
+        )
+        assert missing_after_delete.status_code == 404
 
         deactivated = await client.patch(
             f"/api/v1/categories/{ids['category_id']}",

@@ -19,12 +19,12 @@ const NAV_ITEMS = {
     { id: 'dashboard', label: 'Обзор', icon: '▦' },
     { id: 'requests', label: 'Заявки', icon: '◷' },
     { id: 'references', label: 'Магазины и категории', icon: '◫' },
+    { id: 'settings', label: 'Настройки', icon: '⚙' },
     { id: 'account', label: 'Профиль', icon: '⚙' },
   ],
   tenant: [
-    { id: 'dashboard', label: 'Главная', icon: '▦' },
-    { id: 'requests', label: 'Заявки', icon: '◷' },
-    { id: 'account', label: 'Профиль', icon: '⚙' },
+    { id: 'tenant-new', label: 'Новая заявка', icon: '+' },
+    { id: 'tenant-history', label: 'История', icon: '◷' },
   ],
   master: [
     { id: 'master-available', label: 'Доступные', icon: '◷' },
@@ -67,6 +67,10 @@ const state = {
   photoPreviewUrl: null,
   photoModalUrl: null,
   photoModalName: '',
+  photoThumbnails: {},
+  photoThumbnailErrors: {},
+  photoThumbnailGeneration: 0,
+  photoRetentionDays: 7,
   busy: false,
 };
 
@@ -260,7 +264,7 @@ function render() {
           <div class="topbar-right">
             <div class="service-status"><span class="connection-dot ${state.connection === 'online' ? 'online' : state.connection === 'offline' ? 'offline' : ''}" aria-hidden="true"></span>${state.connection === 'online' ? 'Сервис доступен' : state.connection === 'offline' ? 'Нет соединения' : 'Подключение…'}</div>
             ${user?.role !== 'master' ? '<button class="button secondary small" type="button" data-action="open-api-settings">Настроить API</button>' : ''}
-            ${user?.role === 'master' ? '<button class="button secondary small" type="button" data-action="logout">Выйти</button>' : ''}
+            ${user && user.role !== 'admin' ? '<button class="button secondary small" type="button" data-action="logout">Выйти</button>' : ''}
             <div class="account-chip" title="${escapeHtml(roleName(user?.role))}">
               <span class="account-avatar">${escapeHtml(avatar)}</span>
               <span class="account-name">${escapeHtml(accountLabel)}</span>
@@ -341,46 +345,18 @@ function renderView() {
   if (!NAV_ITEMS[currentUser()?.role]) {
     return '<div class="notice error">Для этой учётной записи веб-доступ не настроен. Обратитесь к главному администратору.</div>';
   }
+  if (hasRole('tenant')) return renderTenantWorkspace();
   if (hasRole('master')) return renderMasterTasks();
   switch (state.tab) {
     case 'requests': return renderRequests();
     case 'references': return renderReferences();
+    case 'settings': return renderSettings();
     case 'account': return renderAccount();
     default: return renderDashboard();
   }
 }
 
-function renderRoleSummary() {
-  const counts = state.requests.reduce((result, request) => {
-    result[request.status] = (result[request.status] || 0) + 1;
-    return result;
-  }, {});
-  const caption = hasRole('tenant')
-    ? 'Заявки, созданные вашим магазином'
-    : 'Новые и назначенные вам заявки';
-  return `
-    <section class="stats-grid">
-      ${statCard('Новые', counts.new || 0, 'Ожидают исполнителя', '◷')}
-      ${statCard('В работе', counts.in_progress || 0, 'Выполняются', '↗')}
-      ${statCard('Завершены', counts.done || 0, 'С фотоотчётом', '✓')}
-      ${statCard('На странице', state.requests.length, caption, '▦')}
-    </section>
-    <section class="card">
-      <div class="card-title"><div><h3>${hasRole('tenant') ? 'Последние заявки магазина' : 'Ваши задачи'}</h3><p>${escapeHtml(caption)}</p></div><button class="button secondary small" type="button" data-action="load-requests">Обновить</button></div>
-      ${renderRequestTable(state.requests.slice(0, 5))}
-    </section>
-  `;
-}
-
 function renderDashboard() {
-  if (!hasRole('admin')) {
-    return `
-      <div class="page-tools"><div><h2>${hasRole('tenant') ? 'Заявки вашего магазина' : 'Задачи исполнителя'}</h2><p>${hasRole('tenant') ? 'Создавайте обращения и следите за их выполнением.' : 'Берите новые заявки в работу и прикладывайте фотоотчёт.'}</p></div>
-        <button class="button" type="button" data-tab="requests">Открыть заявки</button></div>
-      ${renderRoleSummary()}
-      ${hasRole('tenant') ? renderCreateRequest() : ''}
-    `;
-  }
   if (!state.dashboard) {
     return `<div class="page-tools"><div><h2>Сводка организации</h2><p>Общее состояние заявок по статусам.</p></div><button class="button secondary" type="button" data-action="refresh-dashboard">Обновить</button></div><div class="card empty-state">Загрузка сводки…</div>`;
   }
@@ -485,15 +461,92 @@ function renderMasterTaskDetail(request) {
       ${request.photoReports?.length ? `
         <section class="master-reports">
           <h3>Фотоотчёт</h3>
-          <div class="master-report-list">${request.photoReports.map((photo) => `
-            <div class="master-report">
-              <span>${escapeHtml(displayDate(photo.createdAt))}</span>
-              <button class="button secondary small" type="button" data-action="view-photo" data-request="${escapeHtml(request.id)}" data-report="${escapeHtml(photo.id)}">Просмотреть</button>
-              <button class="button secondary small" type="button" data-action="download-photo" data-request="${escapeHtml(request.id)}" data-report="${escapeHtml(photo.id)}">Скачать</button>
-            </div>`).join('')}</div>
+          ${renderPhotoReports(request)}
         </section>` : ''}
     </section>
   `;
+}
+
+function renderTenantWorkspace() {
+  if (state.selectedRequest) return renderTenantRequestDetail(state.selectedRequest);
+  return state.tab === 'tenant-history'
+    ? renderTenantHistory()
+    : renderTenantCreate();
+}
+
+function renderTenantCreate() {
+  return `
+    <div class="page-tools">
+      <div><h2>Создать заявку</h2><p>Выберите категорию и коротко опишите проблему.</p></div>
+      <button class="button secondary" type="button" data-tab="tenant-history">История заявок</button>
+    </div>
+    ${renderCreateRequest()}
+  `;
+}
+
+function renderTenantHistory() {
+  return `
+    <div class="page-tools">
+      <div><h2>История заявок</h2><p>Все обращения вашего магазина и их статус.</p></div>
+      <button class="button secondary" type="button" data-action="load-requests" ${state.busy ? 'disabled' : ''}>Обновить</button>
+    </div>
+    ${state.requests.length
+      ? `<div class="tenant-request-list">${state.requests.map(renderTenantRequestCard).join('')}</div>`
+      : `<section class="card empty-state">${state.busy ? 'Загружаем заявки…' : 'Заявок пока нет.'}</section>`}
+    ${state.requestNextCursor ? '<div class="form-actions"><button class="button secondary" type="button" data-action="next-requests">Показать ещё</button></div>' : ''}
+    <div class="form-actions"><button class="button" type="button" data-tab="tenant-new">Создать заявку</button></div>
+  `;
+}
+
+function renderTenantRequestCard(request) {
+  const canDelete = request.status === 'new' && !request.assignedTo;
+  return `
+    <article class="card tenant-request-card">
+      <div class="tenant-request-heading">
+        <div><h3>${escapeHtml(request.categoryName)}</h3><span>${requestStatus(request.status)}</span></div>
+        <time>${escapeHtml(displayDate(request.createdAt))}</time>
+      </div>
+      ${request.comment ? `<p>${escapeHtml(request.comment)}</p>` : ''}
+      <div class="tenant-request-actions">
+        <button class="button secondary" type="button" data-action="open-tenant-request" data-id="${escapeHtml(request.id)}">Подробнее</button>
+        ${canDelete ? `<button class="button danger" type="button" data-action="delete-request" data-id="${escapeHtml(request.id)}">Удалить</button>` : ''}
+      </div>
+    </article>
+  `;
+}
+
+function renderTenantRequestDetail(request) {
+  const canDelete = request.status === 'new' && !request.assignedTo;
+  return `
+    <section class="card tenant-request-detail" id="request-detail">
+      <div class="card-title">
+        <div><h2>${escapeHtml(request.categoryName)}</h2><p>${requestStatus(request.status)} · ${escapeHtml(displayDate(request.createdAt))}</p></div>
+        <button class="button secondary small" type="button" data-action="close-request">К истории</button>
+      </div>
+      <div class="tenant-request-description">${escapeHtml(request.comment || 'Описание не указано.')}</div>
+      ${request.photoReports?.length ? `<section><h3>Фотоотчёт</h3>${renderPhotoReports(request)}</section>` : ''}
+      <div class="tenant-request-actions">
+        ${canDelete ? `<button class="button danger" type="button" data-action="delete-request" data-id="${escapeHtml(request.id)}">Удалить заявку</button>` : ''}
+      </div>
+    </section>
+  `;
+}
+
+function renderPhotoReports(request) {
+  return `<div class="photo-grid">${request.photoReports.map((photo) => {
+    const previewUrl = state.photoThumbnails[photo.id];
+    const previewError = state.photoThumbnailErrors[photo.id];
+    const preview = previewUrl
+      ? `<img src="${escapeHtml(previewUrl)}" alt="" loading="lazy" decoding="async">`
+      : `<span>${previewError ? 'Превью недоступно' : 'Загружаем превью…'}</span>`;
+    return `
+      <div class="photo-item">
+        <button class="photo-preview" type="button" data-action="view-photo" data-request="${escapeHtml(request.id)}" data-report="${escapeHtml(photo.id)}" aria-label="Открыть фотоотчёт">${preview}</button>
+        <div class="photo-meta">${escapeHtml(displaySize(photo.sizeBytes))} · ${escapeHtml(displayDate(photo.createdAt))}${previewError ? `<br>${escapeHtml(previewError)}` : ''}</div>
+        <button class="button secondary small" type="button" data-action="download-photo" data-request="${escapeHtml(request.id)}" data-report="${escapeHtml(photo.id)}">Скачать</button>
+      </div>
+    `;
+  }).join('')}</div>`;
 }
 
 function statCard(label, value, caption, icon) {
@@ -552,11 +605,8 @@ function renderCreateRequest() {
     <section class="card">
       <div class="card-title"><div><h3>Новая заявка</h3><p>Укажите категорию и опишите, что требуется обслужить.</p></div></div>
       <form id="create-request-form" class="form-stack">
-        <div class="field-grid">
-          <div class="field"><label for="create-tenant">Магазин</label><select id="create-tenant" name="tenantId" required>${tenantOptions(pending?.payload.tenantId || currentUser()?.tenantId || '')}</select></div>
-          <div class="field"><label for="create-category">Категория</label><select id="create-category" name="categoryId" required>${categoryOptions(pending?.payload.categoryId || '')}</select></div>
-        </div>
-        <div class="field"><label for="create-comment">Описание</label><textarea id="create-comment" name="comment" maxlength="4000" placeholder="Опишите проблему">${escapeHtml(pending?.payload.comment || '')}</textarea></div>
+        <div class="field"><label for="create-category">Категория</label><select id="create-category" name="categoryId" required>${categoryOptions(pending?.payload.categoryId || '')}</select></div>
+        <div class="field"><label for="create-comment">Что случилось?</label><textarea id="create-comment" name="comment" maxlength="4000" placeholder="Коротко опишите проблему">${escapeHtml(pending?.payload.comment || '')}</textarea></div>
         <div class="form-actions"><button class="button" type="submit" ${state.busy ? 'disabled' : ''}>${pending ? 'Повторить отправку' : 'Отправить заявку'}</button>
           ${pending ? '<span class="form-note">Повторная отправка использует тот же запрос.</span>' : ''}</div>
       </form>
@@ -626,8 +676,8 @@ function renderRequestDetail(request) {
           <section><div class="card-title"><div><h3>История событий</h3><p>${events.length} событий</p></div></div>
             ${events.length ? `<div class="event-list">${events.map((event) => `<div class="event-item"><div class="event-marker"></div><div><div class="event-name">${escapeHtml(EVENT_NAMES[event.eventType] || event.eventType)}</div><div class="event-date">${escapeHtml(displayDate(event.occurredAt))} · ${escapeHtml(event.actorId.slice(0, 8))}…</div>${Object.keys(event.details || {}).length ? `<pre class="event-details">${escapeHtml(JSON.stringify(event.details, null, 2))}</pre>` : ''}</div></div>`).join('')}</div>` : '<div class="muted">История пуста</div>'}
           </section>
-          <section>          <div class="card-title"><div><h3>Фотоотчёты</h3><p>${(request.photoReports || []).length} файлов</p></div></div>
-                ${request.photoReports?.length ? `<div class="photo-grid">${request.photoReports.map((photo) => `<div class="photo-item"><button class="photo-preview" type="button" data-action="view-photo" data-request="${escapeHtml(request.id)}" data-report="${escapeHtml(photo.id)}" aria-label="Просмотреть фотоотчёт"><span aria-hidden="true">Изображение</span></button><div class="photo-meta">${escapeHtml(photo.contentType)}<br>${escapeHtml(displaySize(photo.sizeBytes))} · ${escapeHtml(displayDate(photo.createdAt))}</div><button class="button secondary small" type="button" data-action="download-photo" data-request="${escapeHtml(request.id)}" data-report="${escapeHtml(photo.id)}">Скачать</button></div>`).join('')}</div>` : '<div class="muted">Фотоотчёт пока не добавлен.</div>'}
+          <section><div class="card-title"><div><h3>Фотоотчёты</h3><p>${(request.photoReports || []).length} файлов</p></div></div>
+                ${request.photoReports?.length ? renderPhotoReports(request) : '<div class="muted">Фотоотчёт пока не добавлен.</div>'}
           </section>
         </div>
       </div>
@@ -655,6 +705,24 @@ function renderReferences() {
       <section class="card"><div class="card-title"><div><h3>Магазины</h3><p>${state.tenants.length} записей</p></div></div>${renderTenantTable()}</section>
       <section class="card"><div class="card-title"><div><h3>Категории</h3><p>${state.categories.length} записей</p></div></div>${renderCategoryTable()}</section>
     </div>
+  `;
+}
+
+function renderSettings() {
+  return `
+    <div class="page-tools"><div><h2>Хранение фотографий</h2><p>Настройка применяется ко всем фотоотчётам организации.</p></div></div>
+    <section class="card retention-settings">
+      <div class="card-title"><div><h3>Срок хранения</h3><p>После окончания срока фото и миниатюры удаляются автоматически.</p></div></div>
+      <form id="photo-retention-form" class="form-stack">
+        <div class="field">
+          <label for="photo-retention-days">Удалять фото через</label>
+          <select id="photo-retention-days" name="photoRetentionDays">
+            ${[7, 30, 90, 365].map((days) => `<option value="${days}" ${state.photoRetentionDays === days ? 'selected' : ''}>${days} ${days === 7 ? 'дней (по умолчанию)' : 'дней'}</option>`).join('')}
+          </select>
+        </div>
+        <div class="form-actions"><button class="button" type="submit" ${state.busy ? 'disabled' : ''}>Сохранить</button></div>
+      </form>
+    </section>
   `;
 }
 
@@ -739,6 +807,11 @@ async function loadReferences() {
   state.categories = categories;
 }
 
+async function loadPhotoRetention() {
+  const settings = await api('/settings/photo-retention');
+  state.photoRetentionDays = settings.photoRetentionDays;
+}
+
 function requestQuery(filters = state.requestFilters, cursor = '') {
   const params = new URLSearchParams();
   for (const status of filters.statuses || []) params.append('status', status);
@@ -780,8 +853,11 @@ async function loadMasterRequests(tab = state.tab, cursor = '') {
 
 async function loadRequest(id) {
   clearPhotoPreview();
-  if (!hasRole('master')) state.tab = 'requests';
+  clearPhotoThumbnails();
+  if (hasRole('tenant')) state.tab = 'tenant-history';
+  else if (!hasRole('master')) state.tab = 'requests';
   state.selectedRequest = await api(`/requests/${encodeURIComponent(id)}`);
+  void preloadPhotoThumbnails(state.selectedRequest);
   requestAnimationFrame(() => {
     document.querySelector('#request-detail, .master-task-detail')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
@@ -793,12 +869,17 @@ async function refreshCurrentData() {
   const tasks = [];
   if (user.role === 'admin') {
     tasks.push(api('/dashboard/summary').then((value) => { state.dashboard = value; }));
+    tasks.push(loadPhotoRetention());
   }
   if (user.role === 'master') {
     state.tab = 'master-available';
     tasks.push(loadMasterRequests('master-available'));
   } else {
-    tasks.push(loadReferences());
+    if (user.role === 'admin') {
+      tasks.push(loadReferences());
+    } else {
+      tasks.push(api('/categories').then((categories) => { state.categories = categories; }));
+    }
     tasks.push(loadRequests());
   }
   const results = await Promise.allSettled(tasks);
@@ -826,7 +907,9 @@ async function login(form) {
   clearAccountData();
   state.session = session;
   sessionStorage.setItem('maxops-web-session', JSON.stringify(session));
-  state.tab = session.user.role === 'master' ? 'master-available' : 'dashboard';
+  state.tab = session.user.role === 'master'
+    ? 'master-available'
+    : session.user.role === 'tenant' ? 'tenant-new' : 'dashboard';
   state.selectedRequest = null;
   await refreshCurrentData();
   await checkHealth(false);
@@ -852,8 +935,10 @@ async function logout() {
 
 async function submitRequest(form) {
   const values = Object.fromEntries(new FormData(form));
+  const user = currentUser();
+  if (!user?.tenantId) throw new Error('Для учётной записи не выбран магазин.');
   const payload = {
-    tenantId: values.tenantId,
+    tenantId: user.tenantId,
     categoryId: values.categoryId,
     comment: values.comment.trim() || null,
   };
@@ -875,7 +960,8 @@ async function submitRequest(form) {
     headers: { 'Idempotency-Key': pending.idempotencyKey },
   });
   state.pendingRequest = null;
-  state.selectedRequest = await api(`/requests/${encodeURIComponent(request.id)}`);
+  state.selectedRequest = null;
+  state.tab = 'tenant-history';
   await loadRequests();
   setMessage(`Заявка создана: ${request.id}`);
 }
@@ -888,6 +974,7 @@ async function assignRequest(form) {
     body: { masterId, expectedVersion: request.version },
   });
   state.selectedRequest = await api(`/requests/${encodeURIComponent(request.id)}`);
+  void preloadPhotoThumbnails(state.selectedRequest);
   await loadRequests(state.requestCursor);
   setMessage('Заявка назначена мастеру.');
 }
@@ -922,13 +1009,15 @@ async function completeRequest(form) {
     setMessage('Задача завершена и добавлена в историю.');
   } else {
     state.selectedRequest = await api(`/requests/${encodeURIComponent(request.id)}`);
+    void preloadPhotoThumbnails(state.selectedRequest);
     await loadRequests(state.requestCursor);
     setMessage('Фотоотчёт загружен, заявка завершена.');
   }
 }
 
-async function fetchPhoto(requestId, reportId) {
-  const path = `/requests/${encodeURIComponent(requestId)}/photo-reports/${encodeURIComponent(reportId)}/file`;
+async function fetchPhoto(requestId, reportId, thumbnail = false) {
+  const query = thumbnail ? '?thumbnail=true' : '';
+  const path = `/requests/${encodeURIComponent(requestId)}/photo-reports/${encodeURIComponent(reportId)}/file${query}`;
   const send = (accessToken) => fetch(`${API_ROOT}${path}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
     signal: AbortSignal.timeout(120_000),
@@ -956,7 +1045,7 @@ async function downloadPhoto(requestId, reportId) {
   const objectUrl = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = objectUrl;
-  anchor.download = `photo-report-${reportId}`;
+  anchor.download = `photo-report-${reportId}.webp`;
   document.body.append(anchor);
   anchor.click();
   anchor.remove();
@@ -970,10 +1059,47 @@ async function viewPhoto(requestId, reportId) {
   state.photoModalName = `Фотоотчёт ${reportId}`;
 }
 
+async function preloadPhotoThumbnails(request) {
+  const generation = state.photoThumbnailGeneration;
+  for (const photo of request.photoReports || []) {
+    if (state.photoThumbnails[photo.id] || state.photoThumbnailErrors[photo.id]) continue;
+    try {
+      const blob = await fetchPhoto(request.id, photo.id, true);
+      const objectUrl = URL.createObjectURL(blob);
+      if (
+        generation !== state.photoThumbnailGeneration
+        || state.selectedRequest?.id !== request.id
+      ) {
+        URL.revokeObjectURL(objectUrl);
+        return;
+      }
+      state.photoThumbnails[photo.id] = objectUrl;
+    } catch (error) {
+      state.photoThumbnailErrors[photo.id] = errorText(error);
+    }
+    if (state.selectedRequest?.id === request.id) render();
+  }
+}
+
+async function deleteTenantRequest(requestId) {
+  await api(`/requests/${encodeURIComponent(requestId)}`, { method: 'DELETE' });
+  state.selectedRequest = null;
+  clearPhotoThumbnails();
+  await loadRequests();
+  setMessage('Заявка удалена.');
+}
+
 function clearPhotoPreview() {
   if (state.photoPreviewUrl) URL.revokeObjectURL(state.photoPreviewUrl);
   state.photoPreviewUrl = null;
   state.photoFile = null;
+}
+
+function clearPhotoThumbnails() {
+  state.photoThumbnailGeneration += 1;
+  Object.values(state.photoThumbnails).forEach((url) => URL.revokeObjectURL(url));
+  state.photoThumbnails = {};
+  state.photoThumbnailErrors = {};
 }
 
 function clearAccountData() {
@@ -988,6 +1114,8 @@ function clearAccountData() {
   state.selectedRequest = null;
   state.pendingRequest = null;
   clearPhotoPreview();
+  clearPhotoThumbnails();
+  state.photoRetentionDays = 7;
 }
 
 function closePhotoModal() {
@@ -999,34 +1127,43 @@ function closePhotoModal() {
 
 async function preparePhoto(file) {
   const supportedTypes = ['image/jpeg', 'image/png', 'image/webp'];
-  const maxBytes = 10 * 1024 * 1024;
-  const maxPixels = 40_000_000;
+  const maxUploadBytes = 10 * 1024 * 1024;
+  const targetBytes = 900 * 1024;
+  const maxDimension = 1920;
   if (!supportedTypes.includes(file.type)) {
     throw new Error('Выберите изображение в формате JPEG, PNG или WebP.');
   }
   if (typeof createImageBitmap !== 'function') {
-    if (file.size > maxBytes) throw new Error('Размер фото превышает 10 МБ. Выберите изображение меньшего размера.');
+    if (file.size > maxUploadBytes) throw new Error('Размер фото превышает 10 МБ. Выберите изображение меньшего размера.');
     return file;
   }
   const bitmap = await createImageBitmap(file);
   try {
-    const pixels = bitmap.width * bitmap.height;
-    if (file.size <= maxBytes && pixels <= maxPixels) return file;
-    const scale = Math.min(1, Math.sqrt(maxPixels / pixels), 4000 / Math.max(bitmap.width, bitmap.height));
+    if (
+      file.size <= targetBytes
+      && Math.max(bitmap.width, bitmap.height) <= maxDimension
+    ) return file;
+    const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height));
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(bitmap.width * scale));
     canvas.height = Math.max(1, Math.round(bitmap.height * scale));
     const context = canvas.getContext('2d');
     if (!context) throw new Error('Не удалось подготовить изображение на этом устройстве.');
     context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-    for (const quality of [0.88, 0.78, 0.68, 0.58, 0.48]) {
-      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
-      if (blob?.size <= maxBytes) {
-        const name = file.name.replace(/\.[^.]+$/, '') || 'photo-report';
-        return new File([blob], `${name}.jpg`, { type: 'image/jpeg', lastModified: Date.now() });
-      }
+    let bestBlob = null;
+    for (const quality of [0.82, 0.74, 0.66, 0.58, 0.5]) {
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/webp', quality));
+      if (!blob || blob.type !== 'image/webp') break;
+      bestBlob = blob;
+      if (blob.size <= targetBytes) break;
     }
-    throw new Error('Не удалось уменьшить фото до 10 МБ. Выберите изображение меньшего размера.');
+    if (!bestBlob) {
+      if (file.size > maxUploadBytes) throw new Error('Не удалось сжать фото. Выберите изображение меньшего размера.');
+      return file;
+    }
+    if (bestBlob.size > maxUploadBytes) throw new Error('Фото после сжатия всё ещё превышает 10 МБ.');
+    const name = file.name.replace(/\.[^.]+$/, '') || 'photo-report';
+    return new File([bestBlob], `${name}.webp`, { type: 'image/webp', lastModified: Date.now() });
   } finally {
     bitmap.close();
   }
@@ -1061,6 +1198,7 @@ document.addEventListener('click', (event) => {
       state.error = null;
       state.selectedRequest = null;
       clearPhotoPreview();
+      clearPhotoThumbnails();
       if (hasRole('master')) {
         state.requests = [];
         state.requestNextCursor = null;
@@ -1071,6 +1209,8 @@ document.addEventListener('click', (event) => {
         perform(() => loadMasterRequests(tab));
       } else if (tab === 'dashboard' && hasRole('admin')) {
         perform(async () => { state.dashboard = await api('/dashboard/summary'); });
+      } else if (tab === 'tenant-history' && hasRole('tenant')) {
+        perform(loadRequests);
       } else if (tab === 'requests' && !state.requests.length) {
         perform(loadRequests);
       } else if (tab === 'references' && (!state.tenants.length || !state.categories.length)) {
@@ -1125,10 +1265,19 @@ document.addEventListener('click', (event) => {
     case 'open-master-task':
       perform(() => loadRequest(id));
       break;
+    case 'open-tenant-request':
+      perform(() => loadRequest(id));
+      break;
     case 'close-request':
       clearPhotoPreview();
       state.selectedRequest = null;
+      clearPhotoThumbnails();
       render();
+      break;
+    case 'delete-request':
+      if (window.confirm('Удалить эту новую заявку? Это действие нельзя отменить.')) {
+        perform(() => deleteTenantRequest(id));
+      }
       break;
     case 'assign-self':
       perform(() => assignSelf(id, Number(actionButton.dataset.version)));
@@ -1203,6 +1352,18 @@ document.addEventListener('submit', (event) => {
   }
   if (form.id === 'complete-form') {
     perform(() => completeRequest(form));
+    return;
+  }
+  if (form.id === 'photo-retention-form') {
+    perform(async () => {
+      const values = Object.fromEntries(new FormData(form));
+      const result = await api('/settings/photo-retention', {
+        method: 'PATCH',
+        body: { photoRetentionDays: Number(values.photoRetentionDays) },
+      });
+      state.photoRetentionDays = result.photoRetentionDays;
+      setMessage(`Срок хранения фото установлен: ${result.photoRetentionDays} дней.`);
+    });
     return;
   }
   if (form.id === 'create-tenant-form') {
@@ -1304,6 +1465,9 @@ async function initialize() {
         }
       }
       if (state.session) {
+        if (state.session.user.role === 'tenant' && !['tenant-new', 'tenant-history'].includes(state.tab)) {
+          state.tab = 'tenant-new';
+        }
         try {
           await refreshCurrentData();
         } catch (error) {

@@ -34,6 +34,7 @@ class PhotoReportRead(APIModel):
     size_bytes: int
     created_at: datetime
     file_url: str
+    thumbnail_url: str
 
 
 class RequestRead(APIModel):
