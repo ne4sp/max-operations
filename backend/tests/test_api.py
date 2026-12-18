@@ -8,6 +8,7 @@ from PIL import Image
 
 from app.core.config import get_settings
 from app.main import app
+from app.models import Organization, Role, User
 
 
 async def login(client: httpx.AsyncClient, username: str) -> dict:
@@ -71,6 +72,195 @@ async def test_login_refresh_and_logout(api_context: dict[str, object]) -> None:
             json={"refreshToken": refreshed.json()["refreshToken"]},
         )
         assert rejected.status_code == 401
+
+
+@pytest.mark.anyio
+async def test_admin_can_create_and_list_non_admin_users(
+    api_context: dict[str, object],
+) -> None:
+    ids = api_context["ids"]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        admin_tokens = await login(client, "admin")
+        admin_headers = authorization(admin_tokens["accessToken"])
+
+        created_tenant = await client.post(
+            "/api/v1/tenants",
+            headers=admin_headers,
+            json={"name": "Пункт выдачи", "floor": "2 этаж"},
+        )
+        assert created_tenant.status_code == 201
+        tenant_id = created_tenant.json()["id"]
+
+        created_store_user = await client.post(
+            "/api/v1/users",
+            headers=admin_headers,
+            json={
+                "username": "  New.Store.User ",
+                "displayName": "  Новый администратор магазина ",
+                "password": "temporary-password-1",
+                "role": "tenant",
+                "tenantId": tenant_id,
+            },
+        )
+        assert created_store_user.status_code == 201, created_store_user.text
+        store_user = created_store_user.json()
+        assert store_user["username"] == "new.store.user"
+        assert store_user["displayName"] == "Новый администратор магазина"
+        assert store_user["role"] == "tenant"
+        assert store_user["tenantId"] == tenant_id
+        assert "password" not in store_user
+        assert "passwordHash" not in store_user
+
+        new_user_login = await client.post(
+            "/api/v1/auth/login",
+            json={"username": "NEW.STORE.USER", "password": "temporary-password-1"},
+        )
+        assert new_user_login.status_code == 200
+        assert new_user_login.json()["user"]["tenantId"] == tenant_id
+
+        created_master = await client.post(
+            "/api/v1/users",
+            headers=admin_headers,
+            json={
+                "username": "new.master",
+                "displayName": "Новый исполнитель",
+                "password": "temporary-password-2",
+                "role": "master",
+            },
+        )
+        assert created_master.status_code == 201, created_master.text
+        assert created_master.json()["tenantId"] is None
+
+        created_director = await client.post(
+            "/api/v1/users",
+            headers=admin_headers,
+            json={
+                "username": "new.director",
+                "displayName": "Новый директор",
+                "password": "temporary-password-8",
+                "role": "director",
+            },
+        )
+        assert created_director.status_code == 201, created_director.text
+
+        with api_context["test_session"]() as db:
+            other_organization = Organization(name=f"Other Org {uuid4()}")
+            db.add(other_organization)
+            db.flush()
+            db.add(
+                User(
+                    organization_id=other_organization.id,
+                    username="user.from.other.organization",
+                    display_name="Чужой пользователь",
+                    password_hash="not-used-in-this-test",
+                    role=Role.MASTER,
+                )
+            )
+            db.commit()
+
+        listed = await client.get(
+            "/api/v1/users?role=tenant",
+            headers=admin_headers,
+        )
+        assert listed.status_code == 200
+        assert {item["username"] for item in listed.json()} == {
+            "tenant",
+            "new.store.user",
+        }
+        all_users = await client.get("/api/v1/users", headers=admin_headers)
+        assert all_users.status_code == 200
+        assert "user.from.other.organization" not in {
+            item["username"] for item in all_users.json()
+        }
+
+        duplicate = await client.post(
+            "/api/v1/users",
+            headers=admin_headers,
+            json={
+                "username": "NEW.STORE.USER",
+                "displayName": "Дубликат",
+                "password": "temporary-password-3",
+                "role": "master",
+            },
+        )
+        assert duplicate.status_code == 409
+
+        cannot_create_admin = await client.post(
+            "/api/v1/users",
+            headers=admin_headers,
+            json={
+                "username": "second.admin",
+                "displayName": "Другой администратор",
+                "password": "temporary-password-4",
+                "role": "admin",
+            },
+        )
+        assert cannot_create_admin.status_code == 422
+
+        tenant_tokens = await login(client, "tenant")
+        forbidden_list = await client.get(
+            "/api/v1/users",
+            headers=authorization(tenant_tokens["accessToken"]),
+        )
+        assert forbidden_list.status_code == 403
+        forbidden_create = await client.post(
+            "/api/v1/users",
+            headers=authorization(tenant_tokens["accessToken"]),
+            json={
+                "username": "forbidden.master",
+                "displayName": "Запрещённый исполнитель",
+                "password": "temporary-password-5",
+                "role": "master",
+            },
+        )
+        assert forbidden_create.status_code == 403
+
+        missing_tenant = await client.post(
+            "/api/v1/users",
+            headers=admin_headers,
+            json={
+                "username": "tenant.without.shop",
+                "displayName": "Без магазина",
+                "password": "temporary-password-6",
+                "role": "tenant",
+            },
+        )
+        assert missing_tenant.status_code == 422
+
+        role_with_tenant = await client.post(
+            "/api/v1/users",
+            headers=admin_headers,
+            json={
+                "username": "master.with.shop",
+                "displayName": "Исполнитель с магазином",
+                "password": "temporary-password-7",
+                "role": "master",
+                "tenantId": str(ids["shop_id"]),
+            },
+        )
+        assert role_with_tenant.status_code == 422
+
+        inactive_tenant = await client.patch(
+            f"/api/v1/tenants/{tenant_id}",
+            headers=admin_headers,
+            json={"isActive": False},
+        )
+        assert inactive_tenant.status_code == 200
+        user_for_inactive_tenant = await client.post(
+            "/api/v1/users",
+            headers=admin_headers,
+            json={
+                "username": "tenant.with.inactive.shop",
+                "displayName": "Неактивный магазин",
+                "password": "temporary-password-9",
+                "role": "tenant",
+                "tenantId": tenant_id,
+            },
+        )
+        assert user_for_inactive_tenant.status_code == 422
 
 
 @pytest.mark.anyio

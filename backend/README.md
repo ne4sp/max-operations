@@ -4,6 +4,8 @@ FastAPI backend приложения «Максимум Операции». API 
 `/api/v1`; модели SQLAlchemy и миграции Alembic находятся в этом каталоге.
 Обзор API и ролей: [карта backend](../BACKEND_MAP.md). Инструкция быстрого
 запуска сервера: [корневой README](../README.md).
+Полный контракт маршрутов: [API](../api.md). Команды и параметры CLI:
+[CLI](../cli.md).
 
 ## Быстрый запуск через Docker Compose
 
@@ -46,14 +48,19 @@ docker compose exec api uv run --no-sync python -m app.cli create-user \
 
 Авторизуйтесь в `/docs` через `POST /api/v1/auth/login`, затем создайте
 магазины и категории через `/api/v1/tenants` и `/api/v1/categories`.
-Остальные роли создаются той же CLI-командой. Для пользователя `tenant`
-передайте UUID активного магазина:
+Остальных пользователей можно создать той же CLI-командой или через
+административный API `POST /api/v1/users`. API разрешает создавать роли
+`tenant`, `master` и `director`, но не дополнительные учётные записи `admin`.
+Для пользователя `tenant` передайте UUID активного магазина:
 
 ```bash
 docker compose exec api uv run --no-sync python -m app.cli create-user \
   --username tenant1 --display-name "Магазин 1" --role tenant \
   --tenant-id <UUID-магазина>
 ```
+
+Подробности по ролям, форматам и ответам приведены в
+[документации API](../api.md) и [инструкции CLI](../cli.md).
 
 ## Локальная разработка и тесты
 
